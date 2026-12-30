@@ -1763,6 +1763,7 @@ binder_data_write_radio_data_profile_new(
     dp->enabled = TRUE;
     dp->supportedApnTypesBitmap =
         binder_radio_apn_types_for_profile(setup->profile_id, config);
+    dp->bearerBitmap = binder_radio_bearers_for_profile(setup->profile_id);
     binder_copy_hidl_string(writer, &dp->mvnoMatchData, NULL);
     return dp;
 }
@@ -2041,6 +2042,7 @@ binder_data_api_write_setup_data_call_args_hidl_1_4(
     dp->enabled = TRUE;
     dp->supportedApnTypesBitmap =
         binder_radio_apn_types_for_profile(setup->profile_id, config);
+    dp->bearerBitmap = binder_radio_bearers_for_profile(setup->profile_id);
     gbinder_writer_append_struct(args, dp, &binder_data_profile_1_4_type, NULL);
 
     gbinder_writer_append_bool(args, TRUE); /* roamingAllowed */
@@ -2216,6 +2218,7 @@ binder_data_api_write_setup_data_call_args_hidl_1_5(
     dp->enabled = TRUE;
     dp->supportedApnTypesBitmap =
         binder_radio_apn_types_for_profile(setup->profile_id, config);
+    dp->bearerBitmap = binder_radio_bearers_for_profile(setup->profile_id);
     gbinder_writer_append_struct(args, dp, &binder_data_profile_1_5_type, NULL);
 
     gbinder_writer_append_bool(args, TRUE); /* roamingAllowed */
@@ -2500,7 +2503,8 @@ binder_data_api_write_setup_data_call_args_aidl(
     gbinder_writer_append_bool(&dp, TRUE);  /* enabled */
     gbinder_writer_append_int32(&dp,        /* supportedApnTypesBitmap */
         binder_radio_apn_types_for_profile(setup->profile_id, config));
-    gbinder_writer_append_int32(&dp, 0);    /* bearerBitmap */
+    gbinder_writer_append_int32(&dp,        /* bearerBitmap */
+        binder_radio_bearers_for_profile(setup->profile_id));
     gbinder_writer_append_int32(&dp, 0);    /* mtuV4 */
     gbinder_writer_append_int32(&dp, 0);    /* mtuV6 */
     gbinder_writer_append_bool(&dp, FALSE); /* preferred */
