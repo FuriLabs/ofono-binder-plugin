@@ -1,6 +1,7 @@
 /*
  *  oFono - Open Source Telephony - binder based adaptation
  *
+ *  Copyright (C) 2026 Jolla Mobile Ltd
  *  Copyright (C) 2024 Slava Monich <slava@monich.com>
  *  Copyright (C) 2021-2022 Jolla Ltd.
  *
@@ -28,10 +29,10 @@
 #include <ofono/voicecall.h>
 
 #include <radio_client.h>
-#include <radio_instance.h>
+#include <radio_network_types.h>
 #include <radio_request.h>
 #include <radio_request_group.h>
-#include <radio_util.h>
+#include <radio_voice_types.h>
 
 #include <gbinder_reader.h>
 #include <gbinder_writer.h>
@@ -40,62 +41,146 @@
 #include <gutil_intarray.h>
 #include <gutil_ints.h>
 #include <gutil_macros.h>
+#include <gutil_misc.h>
 #include <gutil_ring.h>
 #include <gutil_strv.h>
 
 #define VOICECALL_BLOCK_TIMEOUT_MS (5*1000)
+#define VOICECALL_DIAL_TIMEOUT_MS (300* 1000)
+
+/* How long a call list poll may wait for a call control response */
+#define VOICECALL_CLCC_DEFER_TIMEOUT_MS (5*1000)
 
 enum binder_voicecall_events {
     VOICECALL_EVENT_CALL_STATE_CHANGED,
     VOICECALL_EVENT_SUPP_SVC_NOTIFICATION,
     VOICECALL_EVENT_RINGBACK_TONE,
     VOICECALL_EVENT_ECCLIST_CHANGED, /* IRadio 1.4 specific */
+    VOICECALL_EVENT_SRVCC_STATE,
     VOICECALL_EVENT_COUNT
+};
+
+enum binder_voicecall_network_events {
+    VOICECALL_NETWORK_EVENT_SUPP_SVC_NOTIFICATION,
+    VOICECALL_NETWORK_EVENT_COUNT
 };
 
 enum binder_voicecall_ext_events {
     VOICECALL_EXT_CALL_STATE_CHANGED,
     VOICECALL_EXT_CALL_DISCONNECTED,
     VOICECALL_EXT_CALL_SUPP_SVC_NOTIFICATION,
+    VOICECALL_EXT_CALL_RINGBACK_TONE,
     VOICECALL_EXT_EVENT_COUNT
 };
 
+/*
+ * The dialing state machine
+ *
+ * +===========+
+ * | DIAL_IDLE | <------------------------+
+ * +===========+                          |
+ *      |                                 |
+ *    dial()                              |
+ *      |                                 |
+ *      v                                 |
+ * +-----------+                          |
+ * | ask modem |                          |
+ * | to dial   |                          |
+ * +-----------+                          |
+ *      |                            +------------+
+ *      v                            | complete   |
+ * +==============+     modem dial   | the dial() |
+ * | DIAL_STARTED | --- request ---> | request    |
+ * +==============+     fails        +------------+
+ *      |         \                    ^        ^
+ *  modem dial   new call              |        |
+ *  request      spontaneously      modem dial  |
+ *  succeeds     appears            request     |
+ *      |             \             completes   |
+ *      |              v               |        |
+ *      |        +----------------+    |        |
+ *      |        | notify ofono   |    |   +----------------+
+ *      |        | about new call |    |   | notify ofono   |
+ *      |        +----------------+    |   | about new call |
+ *      |                |             |   +----------------+
+ *      |                v             |        ^
+ *      |            +====================+     |
+ *      |            | DIAL_CALL_APPEARED |   new call
+ *      |            +====================+   appears
+ *      v                                       |
+ * +---------------+                    +===============+
+ * | ask modem for | -----------------> | DIAL_FINISHED |
+ * | list of calls |                    +===============+
+ * +---------------+
+ *
+ * ofono core must be notified about the new call (and its id assigned by
+ * the modem) before the dial() request gets completed. Otherwise ofono
+ * generates its own id for the new call (but doesn't tell us what it is).
+ *
+ * There's overall timeout VOICECALL_DIAL_TIMEOUT_MS for the whole sequence.
+ * If the timeout is triggered, the state gets reset back to DIAL_IDLE and
+ * the* dial() request is completed with a generic error.
+ */
+enum binder_voicecall_dial_state {
+    VOICECALL_DIAL_IDLE,
+    VOICECALL_DIAL_STARTED,
+    VOICECALL_DIAL_CALL_APPEARED,
+    VOICECALL_DIAL_FINISHED
+};
+
+typedef struct binder_voicecall_api BinderVoiceCallApi;
+
 typedef struct binder_voicecall {
     struct ofono_voicecall* vc;
+    const BinderVoiceCallApi* api;
     char* log_prefix;
     GSList* calls;
     BinderExtCall* ext;
     BinderImsReg* ims_reg;
-    RadioInstance* instance;
-    RadioRequestGroup* g;
-    RadioClient* network_client;
-    RADIO_AIDL_INTERFACE interface_aidl;
-    ofono_voicecall_cb_t cb;
-    void* data;
+    RadioRequestGroup* voice_g;
+    RadioRequestGroup* network_g;
+    ofono_voicecall_cb_t dial_cb;
+    void* dial_data;
+    guint dial_timeout_id;
+    enum binder_voicecall_dial_state dial_state;
+    GUtilIntArray* dial_ids;
     GUtilIntArray* local_release_ids;
+    GUtilIntArray* srvcc_ids; /* ext calls that SRVCC moved to IRadio */
+    gboolean srvcc_started;
     GUtilIdleQueue* idleq;
     GUtilRing* dtmf_queue;
     GUtilInts* local_hangup_reasons;
     GUtilInts* remote_hangup_reasons;
-    RadioRequest* send_dtmf_req;
+    RadioRequest* dtmf_req;
     RadioRequest* clcc_poll_req;
+    guint clcc_ops;      /* Number of outstanding call control requests */
+    guint clcc_defer_id; /* Timeout, non-zero while polls are being held */
+    gboolean clcc_wanted; /* A poll was held and is yet to be sent */
     guint ext_send_dtmf_id;
+    gboolean use_start_stop_dtmf;
+    guint dtmf_timer_id;
     guint ext_req_id;
+    GSList* ext_hangups;
     gulong ext_event[VOICECALL_EXT_EVENT_COUNT];
-    gulong radio_event[VOICECALL_EVENT_COUNT];
-    gulong supp_svc_notification_id;
-    gulong ringback_tone_event_id;
-    gulong network_supp_svc_notify_id;
+    gulong voice_event[VOICECALL_EVENT_COUNT];
+    gulong network_event[VOICECALL_NETWORK_EVENT_COUNT];
 } BinderVoiceCall;
 
 typedef struct binder_voicecall_cb_data {
     int ref_count;
     int pending_call_count;
     int success;
+    gboolean submitted;
     BinderVoiceCall* self;
     ofono_voicecall_cb_t cb;
     gpointer data;
 } BinderVoiceCallCbData;
+
+typedef struct binder_voicecall_ext_hangup {
+    BinderVoiceCall* self;
+    BinderVoiceCallCbData* cbd;
+    guint id;
+} BinderVoiceCallExtHangup;
 
 typedef struct binder_voicecall_lastcause_data {
     BinderVoiceCall* self;
@@ -109,9 +194,66 @@ typedef struct binder_voicecall_info {
 
 #define ANSWER_FLAGS BINDER_EXT_CALL_ANSWER_NO_FLAGS
 
+/* Timings for startDtmf/stopDtmf (useStartStopDtmf) */
+#define DTMF_TONE_DURATION_MS (200)
+#define DTMF_TONE_GAP_MS (100)
+
+/* SrvccState from types.hal and SrvccState.aidl */
+enum binder_srvcc_state {
+    BINDER_SRVCC_HANDOVER_STARTED,
+    BINDER_SRVCC_HANDOVER_COMPLETED,
+    BINDER_SRVCC_HANDOVER_FAILED,
+    BINDER_SRVCC_HANDOVER_CANCELED
+};
+
 #define DBG_(self,fmt,args...) DBG("%s" fmt, (self)->log_prefix, ##args)
-#define DBG__(vc,fmt,args...) \
-    DBG("%s" fmt, binder_voicecall_get_data(vc)->log_prefix, ##args)
+#define REQ_NAME_(self,req) radio_client_req_name((self)->voice_g->client, req)
+
+/* Binder API flavors */
+struct binder_voicecall_api {
+    const char* name;
+    BinderWriteStringArg write_string_arg;
+    RADIO_IND voice_call_state_changed_ind;
+    RADIO_IND voice_indicate_ringback_tone_ind;
+    RADIO_IND voice_current_emergency_number_list_ind;
+    RADIO_IND voice_supp_svc_notify_ind;
+    RADIO_IND network_supp_svc_notify_ind;
+    void (*handle_supp_svc_notify)(
+        BinderVoiceCall* self,
+        GBinderReader* reader);
+    RADIO_REQ network_set_supp_service_notifications_req;
+    RADIO_REQ voice_dial_req;
+    void (*write_dial_args)(
+        GBinderWriter* writer,
+        const char* address,
+        int clir);
+    RADIO_REQ voice_accept_call_req;
+    RADIO_REQ voice_reject_call_req;
+    RADIO_REQ voice_hangup_req;
+    RADIO_REQ voice_conference_req;
+    RADIO_REQ voice_explicit_call_transfer_req;
+    RADIO_REQ voice_separate_connection_req;
+    RADIO_REQ voice_switch_waiting_or_holding_and_active_req;
+    RADIO_REQ voice_hangup_foreground_resume_background_req;
+    RADIO_REQ voice_hangup_waiting_or_background_req;
+    RADIO_REQ voice_send_dtmf_req;
+    RADIO_REQ voice_start_dtmf_req;
+    RADIO_REQ voice_stop_dtmf_req;
+    RADIO_REQ voice_get_last_call_fail_cause_req;
+    guint (*read_last_call_fail_cause)(
+        GBinderReader* reader);
+    RADIO_REQ voice_get_current_calls_req;
+    GSList* (*read_call_list)(
+        GBinderReader* reader,
+        RADIO_RESP resp);
+    char** (*read_ecclist)(
+        BinderVoiceCall* self,
+        GBinderReader* reader);
+    RADIO_IND voice_srvcc_state_notify_ind;
+};
+
+static const BinderVoiceCallApi binder_voicecall_api_hidl;
+static const BinderVoiceCallApi binder_voicecall_api_aidl;
 
 static
 void
@@ -149,6 +291,12 @@ binder_voicecall_cbd_unref(
     BinderVoiceCallCbData* cbd)
 {
     if (!--cbd->ref_count) {
+        if (!cbd->submitted && cbd->cb) {
+            struct ofono_error err;
+
+            /* Nothing was sent, oFono core is still waiting for an answer */
+            cbd->cb(binder_error_failure(&err), cbd->data);
+        }
         gutil_slice_free(cbd);
     }
 }
@@ -159,18 +307,28 @@ binder_voicecall_clear_dtmf_queue(
     BinderVoiceCall* self)
 {
     gutil_ring_clear(self->dtmf_queue);
+    if (self->use_start_stop_dtmf && (self->dtmf_timer_id || self->dtmf_req)) {
+        /*
+         * A tone may be playing (or about to start, if startDtmf is
+         * still pending). Don't leave it on, fire and forget stopDtmf.
+         * If the tone has already been stopped, it's redundant but
+         * harmless.
+         */
+        binder_submit_request(self->voice_g, self->api->voice_stop_dtmf_req);
+    }
+    gutil_source_clear(&self->dtmf_timer_id);
     if (self->ext_send_dtmf_id) {
         binder_ext_call_cancel(self->ext, self->ext_send_dtmf_id);
         self->ext_send_dtmf_id = 0;
     }
-    if (self->send_dtmf_req) {
-        radio_request_drop(self->send_dtmf_req);
-        self->send_dtmf_req = NULL;
+    if (self->dtmf_req) {
+        radio_request_drop(self->dtmf_req);
+        self->dtmf_req = NULL;
     }
 }
 
 static
-enum ofono_call_mode
+enum ofono_call_status
 binder_voicecall_ext_call_state_to_ofono(
     BINDER_EXT_CALL_STATE state)
 {
@@ -192,6 +350,27 @@ binder_voicecall_ext_call_state_to_ofono(
     }
     DBG("unexpected call state %d", state);
     return OFONO_CALL_STATUS_DISCONNECTED;
+}
+
+static
+gboolean
+binder_voicecall_is_dialed_call(
+    const struct ofono_call* oc)
+{
+    /* which calls ofono will recognize as "dialed" */
+    switch (oc->status) {
+    case OFONO_CALL_STATUS_DIALING:
+    case OFONO_CALL_STATUS_ALERTING:
+        return TRUE;
+    case OFONO_CALL_STATUS_ACTIVE:
+        return (oc->direction == OFONO_CALL_DIRECTION_MOBILE_ORIGINATED);
+    case OFONO_CALL_STATUS_HELD:
+    case OFONO_CALL_STATUS_INCOMING:
+    case OFONO_CALL_STATUS_WAITING:
+    case OFONO_CALL_STATUS_DISCONNECTED:
+        break;
+    }
+    return FALSE;
 }
 
 static
@@ -230,106 +409,6 @@ binder_voicecall_info_free(
     gpointer data)
 {
     g_slice_free(BinderVoiceCallInfo, data);
-}
-
-static
-BinderVoiceCallInfo*
-binder_voicecall_info_new(
-    const RadioCall* rc)
-{
-    BinderVoiceCallInfo* call = g_slice_new0(BinderVoiceCallInfo);
-    struct ofono_call* oc = &call->oc;
-
-    ofono_call_init(oc);
-
-    oc->status = rc->state;
-    oc->id = rc->index;
-    oc->direction = rc->isMT ?
-        OFONO_CALL_DIRECTION_MOBILE_TERMINATED :
-        OFONO_CALL_DIRECTION_MOBILE_ORIGINATED;
-    oc->type = rc->isVoice ?
-        OFONO_CALL_MODE_VOICE :
-        OFONO_CALL_MODE_UNKNOWN;
-    if (rc->name.len) {
-        g_strlcpy(oc->name, rc->name.data.str, OFONO_MAX_CALLER_NAME_LENGTH);
-    }
-    oc->phone_number.type = rc->toa;
-    if (rc->number.len) {
-        oc->clip_validity = OFONO_CLIP_VALIDITY_VALID;
-        g_strlcpy(oc->phone_number.number, rc->number.data.str,
-            OFONO_MAX_PHONE_NUMBER_LENGTH);
-    } else {
-        oc->clip_validity = OFONO_CLIP_VALIDITY_NOT_AVAILABLE;
-    }
-
-    DBG("[id=%d,status=%d,type=%d,number=%s,name=%s]", oc->id,
-        oc->status, oc->type, oc->phone_number.number, oc->name);
-
-    return call;
-}
-
-static
-BinderVoiceCallInfo*
-binder_voicecall_info_new_aidl(
-    GBinderReader* reader)
-{
-    BinderVoiceCallInfo* call = g_slice_new0(BinderVoiceCallInfo);
-    struct ofono_call* oc = &call->oc;
-    gboolean is_mt;
-    gboolean is_voice;
-    char* name;
-    char* number;
-
-    gsize address_parcel_size = binder_read_parcelable_size(reader);
-
-    ofono_call_init(oc);
-    if (address_parcel_size) {
-        gsize address_data_read;
-        gsize address_initial_size = gbinder_reader_bytes_read(reader);
-
-        gbinder_reader_read_uint32(reader, &oc->status);
-        gbinder_reader_read_uint32(reader, &oc->id);
-        gbinder_reader_read_int32(reader, &oc->phone_number.type);
-        gbinder_reader_read_bool(reader, NULL); /* isMpty */
-        gbinder_reader_read_bool(reader, &is_mt);
-        oc->direction = is_mt ?
-            OFONO_CALL_DIRECTION_MOBILE_TERMINATED :
-            OFONO_CALL_DIRECTION_MOBILE_ORIGINATED;
-        gbinder_reader_read_int32(reader, NULL); /* als */
-        gbinder_reader_read_bool(reader, &is_voice);
-        oc->type = is_voice ?
-            OFONO_CALL_MODE_VOICE :
-            OFONO_CALL_MODE_UNKNOWN;
-        gbinder_reader_read_bool(reader, NULL);
-        number = gbinder_reader_read_string16(reader);
-        if (number && strlen(number)) {
-            oc->clip_validity = OFONO_CLIP_VALIDITY_VALID;
-            g_strlcpy(oc->phone_number.number, number,
-                OFONO_MAX_PHONE_NUMBER_LENGTH);
-        } else {
-            oc->clip_validity = OFONO_CLIP_VALIDITY_NOT_AVAILABLE;
-        }
-        gbinder_reader_read_int32(reader, NULL); /* als */
-        name = gbinder_reader_read_string16(reader);
-        if (name && strlen(name)) {
-            g_strlcpy(oc->name, name, OFONO_MAX_CALLER_NAME_LENGTH);
-        }
-
-        // Ignore rest of values for now
-        address_data_read = gbinder_reader_bytes_read(reader) - address_initial_size;
-        while (address_data_read < address_parcel_size) {
-            gbinder_reader_read_uint32(reader, NULL);
-            address_data_read += sizeof(guint32);
-        }
-
-        DBG("[id=%d,status=%d,type=%d,number=%s,name=%s]", oc->id,
-            oc->status, oc->type, oc->phone_number.number, oc->name);
-
-        g_free(name);
-        g_free(number);
-    }
-
-    return call;
 }
 
 static
@@ -416,6 +495,53 @@ binder_voicecall_merge_ext_calls(
                 g_slice_dup(BinderVoiceCallInfo, call),
                 binder_voicecall_info_compare);
         }
+    }
+    return list;
+}
+
+static
+gboolean
+binder_voicecall_is_ext_call(
+    BinderVoiceCall* self,
+    guint call_id)
+{
+    if (self->ext) {
+        /* binder_ext_call_get_calls never returns NULL */
+        const BinderExtCallInfo* const* ptr =
+            binder_ext_call_get_calls(self->ext);
+
+        for (; *ptr; ptr++) {
+            if ((*ptr)->call_id == call_id) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static
+GSList*
+binder_voicecall_drop_ext_calls(
+    BinderVoiceCall* self,
+    GSList* list)
+{
+    GSList* l = list;
+
+    /*
+     * IRadio may also report the calls known to ext, including the
+     * multiparty calls hidden by ext. Ext has the full picture of
+     * those, its version is merged back later.
+     */
+    while (l) {
+        GSList* next = l->next;
+        BinderVoiceCallInfo* call = l->data;
+
+        if (binder_voicecall_is_ext_call(self, call->oc.id) &&
+            !gutil_int_array_contains(self->srvcc_ids, (int)call->oc.id)) {
+            binder_voicecall_info_free(call);
+            list = g_slist_delete_link(list, l);
+        }
+        l = next;
     }
     return list;
 }
@@ -589,56 +715,33 @@ binder_voicecall_lastcause_cb(
     struct ofono_voicecall* vc = self->vc;
     const guint cid = data->cid;
 
-    if (status == RADIO_TX_STATUS_OK) {
-        if (error == RADIO_ERROR_NONE) {
-            guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-                RADIO_VOICE_RESP_GET_LAST_CALL_FAIL_CAUSE :
-                RADIO_RESP_GET_LAST_CALL_FAIL_CAUSE;
+    if (status != RADIO_TX_STATUS_OK) {
+        DBG_(self, "getLastCallFailCause tx failed");
+    } else if (error != RADIO_ERROR_NONE) {
+        ofono_warn("Failed to retrive last call fail cause: %s",
+            binder_radio_error_string(error));
+    } else {
+        GBinderReader reader;
+        gint32 cause_code;
 
-            if (resp == code) {
-                GBinderReader reader;
-                /*
-                 * Cause code 0 is invalid and can be used to check if code was
-                 * obtained.
-                 */
-                gint32 cause_code = 0;
+        gbinder_reader_copy(&reader, args);
+        cause_code = self->api->read_last_call_fail_cause(&reader);
 
-                /*
-                 * getLastCallFailCauseResponse(RadioResponseInfo,
-                 *   LastCallFailCauseInfo failCauseinfo);
-                 */
-                gbinder_reader_copy(&reader, args);
-                if (self->interface_aidl == RADIO_AIDL_INTERFACE_NONE) {
-                    const RadioLastCallFailCauseInfo* info =
-                        gbinder_reader_read_hidl_struct(&reader,
-                            RadioLastCallFailCauseInfo);
-                    if (info) {
-                        cause_code = info->causeCode;
-                    }
-                } else {
-                    gbinder_reader_read_int32(&reader, &cause_code);
-                    gbinder_reader_skip_string16(&reader);
-                }
-                if (cause_code) {
-                    enum ofono_disconnect_reason reason =
-                        binder_voicecall_map_cause(self, cid, cause_code);
+        /*
+         * Cause code 0 is invalid and can be used to check if code was
+         * obtained.
+         */
+        if (cause_code) {
+            enum ofono_disconnect_reason reason =
+                binder_voicecall_map_cause(self, cid, cause_code);
 
-                    ofono_info("Call %d ended with cause %d -> ofono reason %d",
-                        cid, cause_code, reason);
-                    ofono_voicecall_disconnected(vc, cid, reason, NULL);
-                    return;
-                }
-            } else {
-                ofono_error("Unexpected getLastCallFailCause response %d",
-                    resp);
-            }
-        } else {
-            ofono_warn("Failed to retrive last call fail cause: %s",
-                binder_radio_error_string(error));
+            ofono_info("Call %d ended with cause %d -> ofono reason %d",
+                cid, cause_code, reason);
+            ofono_voicecall_disconnected(vc, cid, reason, NULL);
+            return;
         }
+        ofono_info("Call %d ended with unknown reason", cid);
     }
-
-    ofono_info("Call %d ended with unknown reason", cid);
     ofono_voicecall_disconnected(vc, cid, OFONO_DISCONNECT_REASON_ERROR, NULL);
 }
 
@@ -651,6 +754,11 @@ binder_voicecall_set_calls(
     struct ofono_voicecall* vc = self->vc;
     GSList* n = list;
     GSList* o = self->calls;
+    ofono_voicecall_cb_t dial_cb = NULL;
+    void* dial_data = NULL;
+    struct ofono_error dial_error;
+
+    binder_error_init_failure(&dial_error);
 
     /* Note: the lists are sorted by id */
     while (n || o) {
@@ -661,6 +769,7 @@ binder_voicecall_set_calls(
             const guint id = oc->oc.id;
 
             /* old call is gone */
+            gutil_int_array_remove_all_fast(self->dial_ids, id);
             if (gutil_int_array_remove_all_fast(self->local_release_ids, id)) {
                 ofono_voicecall_disconnected(vc, id,
                     OFONO_DISCONNECT_REASON_LOCAL_HANGUP, NULL);
@@ -668,43 +777,66 @@ binder_voicecall_set_calls(
                 /* Get disconnect cause before informing oFono core */
                 BinderVoiceCallLastCauseData* reqdata =
                     g_new0(BinderVoiceCallLastCauseData, 1);
-                /* getLastCallFailCause(int32 serial); */
-                guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-                    RADIO_VOICE_REQ_GET_LAST_CALL_FAIL_CAUSE :
-                    RADIO_REQ_GET_LAST_CALL_FAIL_CAUSE;
-                RadioRequest* req2 = radio_request_new2(self->g,
-                    code, NULL,
+                RadioRequest* req = radio_request_new2(self->voice_g,
+                    self->api->voice_get_last_call_fail_cause_req, NULL,
                     binder_voicecall_lastcause_cb, g_free, reqdata);
 
                 reqdata->self = self;
                 reqdata->cid = id;
-                radio_request_submit(req2);
-                radio_request_unref(req2);
+                radio_request_submit(req);
+                radio_request_unref(req);
             }
 
             binder_voicecall_clear_dtmf_queue(self);
             o = o->next;
 
         } else if (nc && (!oc || (nc->oc.id < oc->oc.id))) {
-            /* new call, signal it */
             if (nc->oc.type == OFONO_CALL_MODE_VOICE) {
-                ofono_voicecall_notify(vc, &nc->oc);
-                if (self->cb) {
-                    ofono_voicecall_cb_t cb = self->cb;
-                    void* cbdata = self->data;
-                    struct ofono_error err;
-
-                    self->cb = NULL;
-                    self->data = NULL;
-                    cb(binder_error_ok(&err), cbdata);
+                /* new voice call */
+                if (nc->oc.status != OFONO_CALL_STATUS_INCOMING) {
+                    if (self->dial_state == VOICECALL_DIAL_FINISHED) {
+                        /*
+                         * Will signal the dial completion after ofono
+                         * records the id of the dialed call.
+                         */
+                        if (nc->oc.status == OFONO_CALL_STATUS_DISCONNECTED) {
+                            /*
+                             * Interpret a new call appearing in the
+                             * DISCONNECTED state as a failure to dial.
+                             */
+                            DBG_(self, "new disconnected call");
+                            if (self->dial_cb) {
+                                dial_cb = self->dial_cb;
+                                dial_data = self->dial_data;
+                                self->dial_cb = NULL;
+                                self->dial_data = NULL;
+                            }
+                        } else if (binder_voicecall_is_dialed_call(&nc->oc)) {
+                            /* That's a success */
+                            DBG_(self, "dial ok");
+                            binder_error_init_ok(&dial_error);
+                            if (self->dial_cb) {
+                                dial_cb = self->dial_cb;
+                                dial_data = self->dial_data;
+                                self->dial_cb = NULL;
+                                self->dial_data = NULL;
+                            }
+                        }
+                    } else if (self->dial_state == VOICECALL_DIAL_STARTED) {
+                        DBG_(self, "waiting for modem to finish dialing");
+                        gutil_int_array_append(self->dial_ids, nc->oc.id);
+                        self->dial_state = VOICECALL_DIAL_CALL_APPEARED;
+                    }
                 }
+                ofono_voicecall_notify(vc, &nc->oc);
             }
 
             n = n->next;
 
         } else {
             /* Both old and new call exist */
-            if (!binder_voicecall_ofono_call_equal(&nc->oc, &oc->oc)) {
+            if (!binder_voicecall_ofono_call_equal(&nc->oc, &oc->oc) &&
+                nc->oc.type == OFONO_CALL_MODE_VOICE) {
                 ofono_voicecall_notify(vc, &nc->oc);
             }
             n = n->next;
@@ -714,6 +846,14 @@ binder_voicecall_set_calls(
 
     g_slist_free_full(self->calls, binder_voicecall_info_free);
     self->calls = list;
+
+    if (dial_cb) {
+        DBG_(self, "completing the dial request");
+        self->dial_state = VOICECALL_DIAL_IDLE;
+        gutil_int_array_set_count(self->dial_ids, 0);
+        gutil_source_clear(&self->dial_timeout_id);
+        dial_cb(&dial_error, dial_data);
+    }
 }
 
 static
@@ -733,66 +873,33 @@ binder_voicecall_clcc_poll_cb(
     radio_request_unref(self->clcc_poll_req);
     self->clcc_poll_req = NULL;
 
-    if (status == RADIO_TX_STATUS_OK) {
-        if (error == RADIO_ERROR_NONE) {
-            GBinderReader reader;
-            gsize i;
+    if (status != RADIO_TX_STATUS_OK) {
+        DBG_(self, "getCurrentCalls tx failed");
+    } else if (error != RADIO_ERROR_NONE) {
+        DBG_(self, "getCurrentCalls error %s",
+             binder_radio_error_string(error));
+    } else {
+        GBinderReader reader;
 
-            /* getCurrentCallsResponse(RadioResponseInfo, vec<Call> calls); */
-            gbinder_reader_copy(&reader, args);
+        /*
+         * 1.0/IRadioResponse.hal:
+         * oneway getCurrentCallsResponse(RadioResponseInfo info,
+         *     vec<Call> calls);
+         *
+         * 1.2/IRadioResponse.hal:
+         * oneway getCurrentCallsResponse_1_2(RadioResponseInfo info,
+         *     vec<Call> calls);
+         *
+         * IRadioVoiceResponse.aidl:
+         * void getCurrentCallsResponse(in RadioResponseInfo info,
+         *     in Call[] calls);
+         */
 
-            if (self->interface_aidl == RADIO_AIDL_INTERFACE_NONE) {
-                gsize count = 0;
-                if (resp == RADIO_RESP_GET_CURRENT_CALLS) {
-                    const RadioCall* calls =
-                        gbinder_reader_read_hidl_type_vec(&reader,
-                            RadioCall, &count);
-
-                    if (calls) {
-                        /* Build sorted list */
-                        for (i = 0; i < count; i++) {
-                            list = g_slist_insert_sorted(list,
-                                binder_voicecall_info_new(calls + i),
-                                binder_voicecall_info_compare);
-                        }
-                    }
-                } else if (resp == RADIO_RESP_GET_CURRENT_CALLS_1_2) {
-                    const RadioCall_1_2* calls =
-                        gbinder_reader_read_hidl_type_vec(&reader,
-                            RadioCall_1_2, &count);
-
-                    if (calls) {
-                        /* Build sorted list */
-                        for (i = 0; i < count; i++) {
-                            list = g_slist_insert_sorted(list,
-                                binder_voicecall_info_new(&calls[i].base),
-                                binder_voicecall_info_compare);
-                        }
-                    }
-                } else {
-                    ofono_error("Unexpected getCurrentCalls response %d", resp);
-                }
-            } else {
-                if ((RADIO_VOICE_RESP)resp == RADIO_VOICE_RESP_GET_CURRENT_CALLS) {
-                    gint32 count = 0;
-                    gbinder_reader_read_int32(&reader, &count);
-                    for (i = 0; i < count; i++) {
-                        list = g_slist_insert_sorted(list,
-                            binder_voicecall_info_new_aidl(&reader),
-                            binder_voicecall_info_compare);
-                    }
-                } else {
-                    ofono_error("Unexpected getCurrentCalls response %d", resp);
-                }
-            }
-        } else {
-            /*
-             * Only RADIO_ERROR_NONE and RADIO_ERROR_RADIO_NOT_AVAILABLE
-             * are expected here, all other errors are filtered out by
-             * binder_voicecall_clcc_retry()
-             */
-            GASSERT(error == RADIO_ERROR_RADIO_NOT_AVAILABLE);
-        }
+        /* Build sorted list */
+        gbinder_reader_copy(&reader, args);
+        list = binder_voicecall_drop_ext_calls(self,
+            g_slist_sort(self->api->read_call_list(&reader, resp),
+            binder_voicecall_info_compare));
     }
 
     /* Merge the ongoing ext calls since IRadio may not report them */
@@ -827,22 +934,68 @@ void
 binder_voicecall_clcc_poll(
     BinderVoiceCall* self)
 {
-    if (!self->clcc_poll_req) {
-        /* getCurrentCalls(int32 serial); */
-        guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-            RADIO_VOICE_REQ_GET_CURRENT_CALLS :
-            RADIO_REQ_GET_CURRENT_CALLS;
-        RadioRequest* req = radio_request_new2(self->g,
-            code, NULL,
+    if (self->clcc_defer_id) {
+        DBG_(self, "holding the poll, %u request(s) pending", self->clcc_ops);
+        self->clcc_wanted = TRUE;
+    } else if (!self->clcc_poll_req) {
+        RadioRequest* req = radio_request_new2(self->voice_g,
+            self->api->voice_get_current_calls_req, NULL,
             binder_voicecall_clcc_poll_cb, NULL, self);
 
         radio_request_set_retry(req, BINDER_RETRY_MS, -1);
         radio_request_set_retry_func(req, binder_voicecall_clcc_retry);
-        if (radio_request_submit(req)) {
-            self->clcc_poll_req = req;
-        } else {
-            radio_request_unref(req);
-        }
+        self->clcc_wanted = FALSE;
+        self->clcc_poll_req = radio_request_try_submit(req);
+    }
+}
+
+static
+gboolean
+binder_voicecall_clcc_defer_timeout(
+    gpointer user_data)
+{
+    BinderVoiceCall* self = user_data;
+
+    ofono_warn("%u call control request(s) unanswered, polling calls anyway",
+        self->clcc_ops);
+    self->clcc_defer_id = 0;
+    if (self->clcc_wanted) {
+        binder_voicecall_clcc_poll(self);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * No call list polls while a call control request is pending, as Android's
+ * pollCallsWhenSafe(): a list caught mid-swap has both calls held.
+ */
+static
+void
+binder_voicecall_clcc_defer_begin(
+    BinderVoiceCall* self)
+{
+    self->clcc_ops++;
+    gutil_source_remove(self->clcc_defer_id);
+    self->clcc_defer_id = g_timeout_add(VOICECALL_CLCC_DEFER_TIMEOUT_MS,
+        binder_voicecall_clcc_defer_timeout, self);
+
+    /* It could retry mid-operation, and its result is obsolete anyway */
+    if (self->clcc_poll_req) {
+        radio_request_drop(self->clcc_poll_req);
+        self->clcc_poll_req = NULL;
+        self->clcc_wanted = TRUE;
+    }
+}
+
+static
+void
+binder_voicecall_clcc_defer_end(
+    BinderVoiceCall* self)
+{
+    GASSERT(self->clcc_ops > 0);
+    if (!--self->clcc_ops) {
+        gutil_source_remove(self->clcc_defer_id);
+        self->clcc_defer_id = 0;
     }
 }
 
@@ -855,12 +1008,44 @@ binder_voicecall_cbd_destroy(
 }
 
 static
+BinderVoiceCallCbData*
+binder_voicecall_cbd_ref(
+    BinderVoiceCallCbData* cbd)
+{
+    cbd->ref_count++;
+    return cbd;
+}
+
+/*
+ * A radio request gets its reference when it's created, because it drops
+ * it (calls the destroy notify) whether or not it was submitted.
+ */
+static
+void
+binder_voicecall_request_started(
+    BinderVoiceCallCbData* cbd)
+{
+    cbd->pending_call_count++;
+    cbd->submitted = TRUE;
+}
+
+/* An extension request holds a reference only once it has been accepted */
+static
 void
 binder_voicecall_request_submitted(
     BinderVoiceCallCbData* cbd)
 {
-    cbd->ref_count++;
-    cbd->pending_call_count++;
+    binder_voicecall_cbd_ref(cbd);
+    binder_voicecall_request_started(cbd);
+}
+
+static
+void
+binder_voicecall_radio_request_submitted(
+    BinderVoiceCallCbData* cbd)
+{
+    binder_voicecall_request_started(cbd);
+    binder_voicecall_clcc_defer_begin(cbd->self);
 }
 
 static
@@ -907,6 +1092,8 @@ binder_voicecall_cbd_complete(
 {
     BinderVoiceCallCbData* data = user_data;
 
+    /* This is also where a failed or timed out request ends up */
+    binder_voicecall_clcc_defer_end(data->self);
     binder_voicecall_clcc_poll(data->self);
     binder_voicecall_request_completed(data, status == RADIO_TX_STATUS_OK &&
         error == RADIO_ERROR_NONE);
@@ -928,20 +1115,158 @@ binder_voicecall_cbd_ext_complete(
 
 static
 void
+binder_voicecall_ext_hangup_complete(
+    BinderExtCall* ext,
+    BINDER_EXT_CALL_RESULT result,
+    void* user_data)
+{
+    BinderVoiceCallExtHangup* hangup = user_data;
+    BinderVoiceCall* self = hangup->self;
+
+    /* Unlike binder_voicecall_cbd_ext_complete, leave ext_req_id alone */
+    if (self) {
+        hangup->self = NULL;
+        self->ext_hangups = g_slist_remove(self->ext_hangups, hangup);
+    }
+    binder_voicecall_request_completed(hangup->cbd,
+        result == BINDER_EXT_CALL_RESULT_OK);
+}
+
+static
+void
+binder_voicecall_ext_hangup_destroy(
+    gpointer user_data)
+{
+    BinderVoiceCallExtHangup* hangup = user_data;
+    BinderVoiceCall* self = hangup->self;
+
+    if (self) {
+        self->ext_hangups = g_slist_remove(self->ext_hangups, hangup);
+    }
+    binder_voicecall_cbd_unref(hangup->cbd);
+    g_slice_free(BinderVoiceCallExtHangup, hangup);
+}
+
+static
+gboolean
+binder_voicecall_ext_hangup(
+    BinderVoiceCall* self,
+    const BinderVoiceCallInfo* call,
+    BINDER_EXT_CALL_HANGUP_REASON reason,
+    BinderVoiceCallCbData* cbd)
+{
+    BinderVoiceCallExtHangup* hangup = g_slice_new0(BinderVoiceCallExtHangup);
+
+    /*
+     * Track the request so that it can be cancelled when the voicecall
+     * object is removed. The extension may live longer than us.
+     */
+    hangup->self = self;
+    hangup->cbd = cbd;
+    self->ext_hangups = g_slist_prepend(self->ext_hangups, hangup);
+    hangup->id = binder_ext_call_hangup(call->ext, call->oc.id, reason,
+        BINDER_EXT_CALL_HANGUP_NO_FLAGS, binder_voicecall_ext_hangup_complete,
+        binder_voicecall_ext_hangup_destroy, hangup);
+    if (hangup->id) {
+        binder_voicecall_request_submitted(cbd);
+        return TRUE;
+    } else {
+        self->ext_hangups = g_slist_remove(self->ext_hangups, hangup);
+        g_slice_free(BinderVoiceCallExtHangup, hangup);
+        return FALSE;
+    }
+}
+
+static
+void
 binder_voicecall_request_submit(
     BinderVoiceCall* self,
     RADIO_REQ code,
     BinderVoiceCallCbData* cbd)
 {
-    RadioRequest* req = radio_request_new2(self->g, code, NULL,
-        binder_voicecall_cbd_complete,
-        binder_voicecall_cbd_destroy, cbd);
-
     /* Request data will be unref'ed when the request is done */
-    if (radio_request_submit(req)) {
-        binder_voicecall_request_submitted(cbd);
+    if (binder_submit_request2(self->voice_g, code,
+        binder_voicecall_cbd_complete,
+        binder_voicecall_cbd_destroy, binder_voicecall_cbd_ref(cbd))) {
+        binder_voicecall_radio_request_submitted(cbd);
     }
-    radio_request_unref(req);
+}
+
+static
+void
+binder_voicecall_dial_ok(
+    BinderVoiceCall* self)
+{
+    if (self->dial_state == VOICECALL_DIAL_CALL_APPEARED) {
+        /* We have (or had) a new call, the dial is to be completed */
+        guint i;
+        struct ofono_error dial_error;
+        ofono_voicecall_cb_t dial_cb = self->dial_cb;
+        void* dial_data = self->dial_data;
+
+        binder_error_init_failure(&dial_error);
+
+        /* Examine the calls before resetting dial_ids */
+        for (i = 0; i < self->dial_ids->count; i++) {
+            /*
+             * The call must be there. Removed calls are removed from
+             * dial_ids as well.
+             */
+            const BinderVoiceCallInfo* call =
+                binder_voicecall_find_call_with_id(self,
+                    self->dial_ids->data[i]);
+
+            if (binder_voicecall_is_dialed_call(&call->oc)) {
+                DBG_(self, "dial ok");
+                binder_error_init_ok(&dial_error);
+                break;
+            }
+        }
+
+        self->dial_cb = NULL;
+        self->dial_data = NULL;
+        self->dial_state = VOICECALL_DIAL_IDLE;
+        gutil_source_clear(&self->dial_timeout_id);
+        gutil_int_array_set_count(self->dial_ids, 0);
+
+        if (dial_cb) {
+            DBG_(self, "completing the dial request");
+            dial_cb(&dial_error, dial_data);
+        }
+    } else if (self->dial_state == VOICECALL_DIAL_STARTED) {
+        /*
+         * CLCC will update the oFono call list with proper ids.
+         * It also may be that it will report the call initiated
+         * by the extension.
+         */
+        DBG_(self, "modem finished dialing, requesting call list");
+        binder_voicecall_clcc_poll(self);
+
+        /* Wait for new call to appear (or for timeout to expire) */
+        self->dial_state = VOICECALL_DIAL_FINISHED;
+    }
+}
+
+static
+void
+binder_voicecall_dial_failed(
+    BinderVoiceCall* self)
+{
+    ofono_voicecall_cb_t cb = self->dial_cb;
+    void* cbdata = self->dial_data;
+
+    self->dial_cb = NULL;
+    self->dial_data = NULL;
+    self->dial_state = VOICECALL_DIAL_IDLE;
+    gutil_source_clear(&self->dial_timeout_id);
+    gutil_int_array_set_count(self->dial_ids, 0);
+
+    if (cb) {
+        struct ofono_error err;
+
+        DBG_(self, "failing the dial request");
+        cb(binder_error_failure(&err), cbdata);
+    }
 }
 
 static
@@ -956,42 +1281,16 @@ binder_voicecall_dial_cb(
 {
     BinderVoiceCall* self = user_data;
 
-    if (status == RADIO_TX_STATUS_OK) {
-        if (error == RADIO_ERROR_NONE) {
-            guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-                RADIO_VOICE_RESP_DIAL :
-                RADIO_RESP_DIAL;
-            if (resp == code) {
-                if (self->cb) {
-                    /*
-                     * CLCC will update the oFono call list with
-                     * proper ids if it's not done yet.
-                     */
-                    binder_voicecall_clcc_poll(self);
-                    return;
-                }
-            } else {
-                ofono_error("Unexpected dial response %d", resp);
-            }
-        } else {
-            ofono_error("call failed: %s", binder_radio_error_string(error));
-        }
+    if (status != RADIO_TX_STATUS_OK) {
+        DBG_(self, "dial tx failed");
+    } else if (error != RADIO_ERROR_NONE) {
+        ofono_error("call failed: %s", binder_radio_error_string(error));
+    } else {
+        binder_voicecall_dial_ok(self);
+        return;
     }
 
-    /*
-     * Even though this dial request may have already been completed
-     * successfully by binder_voicecall_clcc_poll_cb, RADIO_REQ_DIAL
-     * may still fail.
-     */
-    if (self->cb) {
-        struct ofono_error err;
-        ofono_voicecall_cb_t cb = self->cb;
-        void* cbdata = self->data;
-
-        self->cb = NULL;
-        self->data = NULL;
-        cb(binder_error_failure(&err), cbdata);
-    }
+    binder_voicecall_dial_failed(self);
 }
 
 static
@@ -1004,18 +1303,11 @@ binder_voicecall_ext_dial_cb(
     BinderVoiceCall* self = user_data;
 
     self->ext_req_id = 0;
-    if (self->cb) {
-        struct ofono_error err;
-        ofono_voicecall_cb_t cb = self->cb;
-        void* cbdata = self->data;
 
-        self->cb = NULL;
-        self->data = NULL;
-        if (result == BINDER_EXT_CALL_RESULT_OK) {
-            cb(binder_error_ok(&err), cbdata);
-        } else {
-            cb(binder_error_failure(&err), cbdata);
-        }
+    if (result == BINDER_EXT_CALL_RESULT_OK) {
+        binder_voicecall_dial_ok(self);
+    } else {
+        binder_voicecall_dial_failed(self);
     }
 }
 
@@ -1047,6 +1339,37 @@ binder_voicecall_ext_clir(
 }
 
 static
+gboolean
+binder_voicecall_dial_timeout_cb(
+    gpointer user_data)
+{
+    BinderVoiceCall* self = user_data;
+
+    self->dial_timeout_id = 0;
+    binder_voicecall_dial_failed(self);
+    return G_SOURCE_REMOVE;
+}
+
+static
+void
+binder_voicecall_dial_started(
+    BinderVoiceCall* self,
+    ofono_voicecall_cb_t cb,
+    void* data)
+{
+    DBG_(self, "started dialing");
+    self->dial_cb = cb;
+    self->dial_data = data;
+    self->dial_state = VOICECALL_DIAL_STARTED;
+    gutil_int_array_set_count(self->dial_ids, 0);
+
+    /* Reset the timeout */
+    gutil_source_remove(self->dial_timeout_id);
+    self->dial_timeout_id = g_timeout_add(VOICECALL_DIAL_TIMEOUT_MS,
+        binder_voicecall_dial_timeout_cb, self);
+}
+
+static
 void
 binder_voicecall_dial(
     struct ofono_voicecall* vc,
@@ -1056,75 +1379,48 @@ binder_voicecall_dial(
     void* data)
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
+    const BinderVoiceCallApi* api = self->api;
     char phbuf[OFONO_PHONE_NUMBER_BUFFER_SIZE];
     const char* phstr = ofono_phone_number_to_string(ph, phbuf);
-    GBinderParent parent;
-    RadioDial* dialInfo;
-    GBinderWriter writer;
+    GBinderWriter args;
     RadioRequest* req;
-    guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_DIAL : RADIO_REQ_DIAL;
 
     ofono_info("dialing \"%s\"", phstr);
-    DBG_(self, "%s,%d,0", phstr, clir);
 
+    /* Reset the state, just in case */
+    self->dial_cb = NULL;
+    self->dial_data = NULL;
+    self->dial_state = VOICECALL_DIAL_IDLE;
+    gutil_int_array_set_count(self->dial_ids, 0);
+    gutil_source_clear(&self->dial_timeout_id);
+
+    /* Try the ext first */
     binder_ext_call_cancel(self->ext, self->ext_req_id);
     if (binder_voicecall_can_ext_dial(self)) {
+        DBG_(self, "ext %s,%d,0", phstr, clir);
         self->ext_req_id = binder_ext_call_dial(self->ext, phstr, ph->type,
             binder_voicecall_ext_clir(clir), BINDER_EXT_CALL_DIAL_FLAGS_NONE,
             binder_voicecall_ext_dial_cb, NULL, self);
         if (self->ext_req_id) {
-            self->cb = cb;
-            self->data = data;
+            binder_voicecall_dial_started(self, cb, data);
             return;
         }
     } else {
         self->ext_req_id = 0;
     }
 
-    /* dial(int32 serial, Dial dialInfo) */
-    req = radio_request_new2(self->g, code, &writer,
+    /* Default action */
+    DBG_(self, "%s,%d,0", phstr, clir);
+    req = radio_request_new2(self->voice_g, api->voice_dial_req, &args,
         binder_voicecall_dial_cb, NULL, self);
+    api->write_dial_args(&args, phstr, clir);
 
-    if (self->interface_aidl == RADIO_AIDL_INTERFACE_NONE) {
-        /* Prepare the Dial structure */
-        dialInfo = gbinder_writer_new0(&writer, RadioDial);
-        dialInfo->clir = clir;
-        binder_copy_hidl_string(&writer, &dialInfo->address, phstr);
-
-        /* Write the parent structure */
-        parent.index = gbinder_writer_append_buffer_object(&writer, dialInfo,
-            sizeof(*dialInfo));
-
-        /* Write the string data */
-        binder_append_hidl_string_data(&writer, dialInfo, address, parent.index);
-
-        /* UUS information is empty but we still need to write a buffer */
-        parent.offset = G_STRUCT_OFFSET(RadioDial, uusInfo.data.ptr);
-        gbinder_writer_append_buffer_object_with_parent(&writer, NULL, 0, &parent);
-    } else {
-        gint32 initial_size;
-        /* Non-null parcelable */
-        gbinder_writer_append_int32(&writer, 1);
-        initial_size = gbinder_writer_bytes_written(&writer);
-        /* Dummy parcelable size, replaced at the end */
-        gbinder_writer_append_int32(&writer, -1);
-        gbinder_writer_append_string16(&writer, phstr);
-        gbinder_writer_append_int32(&writer, clir);
-        /* UUS information array size */
-        gbinder_writer_append_int32(&writer, 0);
-        /* Overwrite parcelable size */
-        gbinder_writer_overwrite_int32(&writer, initial_size,
-            gbinder_writer_bytes_written(&writer) - initial_size);
-    }
-
-    /* Submit the request */
     if (radio_request_submit(req)) {
-        self->cb = cb;
-        self->data = data;
+        binder_voicecall_dial_started(self, cb, data);
     } else {
         struct ofono_error err;
 
+        DBG_(self, "failing the dial request");
         cb(binder_error_failure(&err), data);
     }
     radio_request_unref(req);
@@ -1139,6 +1435,7 @@ binder_voicecall_submit_hangup_req(
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
     RadioRequest* req;
+    const BinderVoiceCallApi* api = self->api;
     const BinderVoiceCallInfo* call =
         binder_voicecall_find_call_with_id(self, cid);
 
@@ -1150,21 +1447,18 @@ binder_voicecall_submit_hangup_req(
      * work better.
      */
     if (call && call->oc.status == OFONO_CALL_STATUS_INCOMING) {
-        guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-            RADIO_VOICE_REQ_HANGUP_WAITING_OR_BACKGROUND :
-            RADIO_REQ_HANGUP_WAITING_OR_BACKGROUND;
         /* hangupWaitingOrBackground(int32_t serial) */
-        req = radio_request_new2(self->g,
-            code, NULL,
-            binder_voicecall_cbd_complete, binder_voicecall_cbd_destroy, cbd);
+        req = radio_request_new2(self->voice_g,
+            api->voice_hangup_waiting_or_background_req, NULL,
+            binder_voicecall_cbd_complete, binder_voicecall_cbd_destroy,
+            binder_voicecall_cbd_ref(cbd));
     } else {
-        /* hangup(int32 serial, int32 index) */
         GBinderWriter writer;
-        guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-            RADIO_VOICE_REQ_HANGUP : RADIO_REQ_HANGUP;
 
-        req = radio_request_new2(self->g, code, &writer,
-            binder_voicecall_cbd_complete, binder_voicecall_cbd_destroy, cbd);
+        /* hangup(int32 serial, int32 index) */
+        req = radio_request_new2(self->voice_g, api->voice_hangup_req, &writer,
+            binder_voicecall_cbd_complete, binder_voicecall_cbd_destroy,
+            binder_voicecall_cbd_ref(cbd));
         gbinder_writer_append_int32(&writer, cid);
     }
 
@@ -1174,13 +1468,13 @@ binder_voicecall_submit_hangup_req(
 
     /* Request data will be unref'ed when the request is done */
     if (radio_request_submit(req)) {
-        binder_voicecall_request_submitted(cbd);
+        binder_voicecall_radio_request_submitted(cbd);
     }
     radio_request_unref(req);
 }
 
 static
-BINDER_EXT_CALL_DISCONNECT_REASON
+BINDER_EXT_CALL_HANGUP_REASON
 binder_voicecall_ext_disconnect_reason(
     const BinderVoiceCallInfo* call)
 {
@@ -1284,12 +1578,8 @@ binder_voicecall_hangup(
             /* Send request to the modem */
             if (call->ext) {
                 DBG_(self, "hanging up ext call id %u", id);
-                if (binder_ext_call_hangup(call->ext, id,
-                    binder_voicecall_ext_disconnect_reason(call),
-                    BINDER_EXT_CALL_HANGUP_NO_FLAGS,
-                    binder_voicecall_cbd_ext_complete,
-                    binder_voicecall_cbd_destroy, cbd)) {
-                    binder_voicecall_request_submitted(cbd);
+                if (binder_voicecall_ext_hangup(self, call,
+                    binder_voicecall_ext_disconnect_reason(call), cbd)) {
                     continue;
                 }
             }
@@ -1341,21 +1631,19 @@ binder_voicecall_release_specific(
     void* data)
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
-    BinderVoiceCallCbData* cbd = binder_voicecall_cbd_new(self, cb, data);
     const BinderVoiceCallInfo* call =
         binder_voicecall_find_call_with_id(self, id);
 
     if (call) {
+        BinderVoiceCallCbData* cbd = binder_voicecall_cbd_new(self, cb, data);
+
         if (call->ext) {
             DBG_(self, "hanging up ext call with id %u", id);
-            if (binder_ext_call_hangup(call->ext, id,
+            if (binder_voicecall_ext_hangup(self, call,
                 binder_voicecall_hangup_filter_incoming_waiting(call) ?
                 BINDER_EXT_CALL_HANGUP_REJECT :
-                BINDER_EXT_CALL_HANGUP_TERMINATE,
-                BINDER_EXT_CALL_HANGUP_NO_FLAGS,
-                binder_voicecall_cbd_ext_complete,
-                binder_voicecall_cbd_destroy, cbd)) {
-                binder_voicecall_request_submitted(cbd);
+                BINDER_EXT_CALL_HANGUP_TERMINATE, cbd)) {
+                binder_voicecall_cbd_unref(cbd);
                 return;
             }
         }
@@ -1367,6 +1655,109 @@ binder_voicecall_release_specific(
 
         DBG_(self, "call id %d not found", id);
         cb(binder_error_failure(&err), data);
+    }
+}
+
+/* SRVCC ids stay until ext no longer lists them */
+static
+void
+binder_voicecall_srvcc_forget_ids(
+    BinderVoiceCall* self)
+{
+    guint i = 0;
+
+    while (i < self->srvcc_ids->count) {
+        const int id = self->srvcc_ids->data[i];
+
+        if (binder_voicecall_is_ext_call(self, id)) {
+            i++;
+        } else {
+            DBG_(self, "ext let go of call %d", id);
+            gutil_int_array_remove_fast(self->srvcc_ids, id);
+        }
+    }
+}
+
+/*
+ * Hands the ext calls over to IRadio: all of them, or (during an SRVCC
+ * that ext was told about first) the ones missing from the new ext list.
+ * Returns TRUE if any was.
+ */
+static
+gboolean
+binder_voicecall_srvcc_move_calls(
+    BinderVoiceCall* self,
+    GSList* ext_list)
+{
+    gboolean moved = FALSE;
+    GSList* l;
+
+    for (l = self->calls; l; l = l->next) {
+        BinderVoiceCallInfo* call = l->data;
+
+        if (call->ext && !(ext_list &&
+            binder_voicecall_list_find_call_link_with_id(ext_list,
+            call->oc.id))) {
+            DBG_(self, "call %u moved to CS", call->oc.id);
+            call->ext = NULL;
+            moved = TRUE;
+            if (!gutil_int_array_contains(self->srvcc_ids, (int)call->oc.id)) {
+                gutil_int_array_append(self->srvcc_ids, (int)call->oc.id);
+            }
+        }
+    }
+    return moved;
+}
+
+static
+void
+binder_voicecall_srvcc_state_event(
+    RadioClient* client,
+    RADIO_IND code,
+    const GBinderReader* args,
+    gpointer user_data)
+{
+    BinderVoiceCall* self = user_data;
+    GBinderReader reader;
+    gint32 state;
+
+    /*
+     * IRadioIndication.hal:
+     * oneway srvccStateNotify(RadioIndicationType type, SrvccState state);
+     *
+     * IRadioVoiceIndication.aidl:
+     * oneway void srvccStateNotify(in RadioIndicationType type,
+     *     in SrvccState state);
+     *
+     * SrvccState: HANDOVER_STARTED, HANDOVER_COMPLETED,
+     * HANDOVER_FAILED, HANDOVER_CANCELED
+     */
+    gbinder_reader_copy(&reader, args);
+    if (!gbinder_reader_read_int32(&reader, &state)) {
+        DBG_(self, "failed to parse SRVCC state");
+        return;
+    }
+
+    DBG_(self, "SRVCC state %d", state);
+    switch (state) {
+    case BINDER_SRVCC_HANDOVER_STARTED:
+        self->srvcc_started = TRUE;
+        break;
+    case BINDER_SRVCC_HANDOVER_COMPLETED:
+        /*
+         * The IMS calls are circuit switched calls now, under the same
+         * ids. They are IRadio's from here on, whatever ext still says,
+         * and the core keeps them as they are.
+         */
+        self->srvcc_started = FALSE;
+        binder_voicecall_srvcc_move_calls(self, NULL);
+        binder_voicecall_srvcc_forget_ids(self);
+        binder_voicecall_clcc_poll(self);
+        break;
+    default:
+        /* Failed or cancelled, the IMS calls stay */
+        self->srvcc_started = FALSE;
+        break;
     }
 }
 
@@ -1390,13 +1781,19 @@ binder_voicecall_ext_supp_svc_notification(
     void* user_data)
 {
     BinderVoiceCall* self = user_data;
+    /*
+     * Which call it is about, if the extension says. oFono's own guess
+     * (id 0) only works with a single call, e.g. it drops a remote hold
+     * while another call is on hold here.
+     */
+    const guint id = binder_ext_call_get_ssn_call_id(ext, ssn);
 
     if (ssn->mt) {
         struct ofono_phone_number ph;
 
         /* MT unsolicited result code */
-        DBG_(self, "MT code: %d, index: %d type: %d number: %s",  ssn->code,
-            ssn->index, ssn->type, ssn->number);
+        DBG_(self, "MT code: %d, index: %d type: %d number: %s call: %u",
+            ssn->code, ssn->index, ssn->type, ssn->number, id);
 
         if (ssn->number && ssn->number[0]) {
             ph.type = ssn->type;
@@ -1405,11 +1802,13 @@ binder_voicecall_ext_supp_svc_notification(
             ph.type = OFONO_NUMBER_TYPE_UNKNOWN;
             ph.number[0] = 0;
         }
-        ofono_voicecall_ssn_mt_notify(self->vc, 0, ssn->code, ssn->index, &ph);
+        ofono_voicecall_ssn_mt_notify(self->vc, id, ssn->code, ssn->index,
+            &ph);
     } else {
         /* MO intermediate result code */
-        DBG_(self, "MO code: %d, index: %d",  ssn->code, ssn->index);
-        ofono_voicecall_ssn_mo_notify(self->vc, 0, ssn->code, ssn->index);
+        DBG_(self, "MO code: %d, index: %d call: %u", ssn->code, ssn->index,
+            id);
+        ofono_voicecall_ssn_mo_notify(self->vc, id, ssn->code, ssn->index);
     }
 }
 
@@ -1446,27 +1845,7 @@ binder_voicecall_supp_svc_notification(
 
 static
 void
-binder_voicecall_hidl_supp_svc_notification(
-    RadioClient* client,
-    RADIO_IND code,
-    const GBinderReader* args,
-    gpointer user_data)
-{
-    BinderVoiceCall* self = user_data;
-    const RadioSuppSvcNotification* ssn;
-    GBinderReader reader;
-
-    gbinder_reader_copy(&reader, args);
-    ssn = gbinder_reader_read_hidl_struct(&reader, RadioSuppSvcNotification);
-    if (ssn) {
-        binder_voicecall_supp_svc_notification(self, ssn->isMT, ssn->code,
-            ssn->index, ssn->type, ssn->number.data.str);
-    }
-}
-
-static
-void
-binder_voicecall_aidl_supp_svc_notification(
+binder_voicecall_supp_svc_notification_cb(
     RadioClient* client,
     RADIO_IND ind,
     const GBinderReader* args,
@@ -1474,21 +1853,13 @@ binder_voicecall_aidl_supp_svc_notification(
 {
     BinderVoiceCall* self = user_data;
     GBinderReader reader;
-    gboolean mt;
-    gint32 code, index, type;
 
+    /*
+     * If handle_supp_svc_notify successfully parses the args, it calls
+     * binder_voicecall_supp_svc_notification
+     */
     gbinder_reader_copy(&reader, args);
-    if (binder_read_parcelable_size(&reader) &&
-        gbinder_reader_read_bool(&reader, &mt) &&
-        gbinder_reader_read_int32(&reader, &code) &&
-        gbinder_reader_read_int32(&reader, &index) &&
-        gbinder_reader_read_int32(&reader, &type)) {
-        char* number = gbinder_reader_read_string16(&reader);
-
-        binder_voicecall_supp_svc_notification(self,
-            mt, code, index, type, number);
-        g_free(number);
-    }
+    self->api->handle_supp_svc_notify(self, &reader);
 }
 
 static
@@ -1519,6 +1890,7 @@ binder_voicecall_answer(
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
     BinderVoiceCallCbData* cbd = binder_voicecall_cbd_new(self, cb, data);
+    RADIO_REQ req = self->api->voice_accept_call_req;
     const BinderVoiceCallInfo* call =
         binder_voicecall_find_call_with_status(self,
             OFONO_CALL_STATUS_INCOMING);
@@ -1528,14 +1900,12 @@ binder_voicecall_answer(
         if (!binder_voicecall_ext_answer(self, cbd)) {
             /* If it's not handled by the extension, revert to IRadio */
             DBG_(self, "answering ext call (fallback)");
-            binder_voicecall_request_submit(self, RADIO_REQ_ACCEPT_CALL, cbd);
+            binder_voicecall_request_submit(self, req, cbd);
         }
     } else {
         /* Default action */
         DBG_(self, "answering current call");
-        guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-            RADIO_VOICE_REQ_ACCEPT_CALL : RADIO_REQ_ACCEPT_CALL;
-        binder_voicecall_request_submit(self, code, cbd);
+        binder_voicecall_request_submit(self, req, cbd);
     }
     binder_voicecall_cbd_unref(cbd);
 }
@@ -1552,26 +1922,21 @@ binder_voicecall_send_dtmf_cb(
 {
     BinderVoiceCall* self = user_data;
 
-    GASSERT(self->send_dtmf_req == req);
-    radio_request_unref(self->send_dtmf_req);
-    self->send_dtmf_req = NULL;
+    GASSERT(self->dtmf_req == req);
+    radio_request_unref(self->dtmf_req);
+    self->dtmf_req = NULL;
 
-    if (status == RADIO_TX_STATUS_OK) {
-        if (error == RADIO_ERROR_NONE) {
-            guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-                RADIO_VOICE_RESP_SEND_DTMF : RADIO_RESP_SEND_DTMF;
-            if (resp == code) {
-                /* Send the next one */
-                binder_voicecall_send_one_dtmf(self);
-                return;
-            } else {
-                ofono_error("Unexpected sendDtmf response %d", resp);
-            }
-        } else {
-            ofono_error("failed to send dtmf: %s",
-                binder_radio_error_string(error));
-        }
+    if (status != RADIO_TX_STATUS_OK) {
+        DBG_(self, "sendDtmf tx failed");
+    } else if (error != RADIO_ERROR_NONE) {
+        ofono_error("failed to send dtmf: %s",
+            binder_radio_error_string(error));
+    } else {
+        /* Send the next one */
+        binder_voicecall_send_one_dtmf(self);
+        return;
     }
+
     binder_voicecall_clear_dtmf_queue(self);
 }
 
@@ -1595,11 +1960,112 @@ binder_voicecall_send_dtmf_ext_cb(
 }
 
 static
+gboolean
+binder_voicecall_dtmf_gap_done(
+    gpointer user_data)
+{
+    BinderVoiceCall* self = user_data;
+
+    self->dtmf_timer_id = 0;
+    binder_voicecall_send_one_dtmf(self);
+    return G_SOURCE_REMOVE;
+}
+
+static
+void
+binder_voicecall_stop_dtmf_cb(
+    RadioRequest* req,
+    RADIO_TX_STATUS status,
+    RADIO_RESP resp,
+    RADIO_ERROR error,
+    const GBinderReader* args,
+    gpointer user_data)
+{
+    BinderVoiceCall* self = user_data;
+
+    GASSERT(self->dtmf_req == req);
+    radio_request_unref(self->dtmf_req);
+    self->dtmf_req = NULL;
+
+    if (status != RADIO_TX_STATUS_OK) {
+        DBG_(self, "stopDtmf tx failed");
+    } else if (error != RADIO_ERROR_NONE) {
+        ofono_error("failed to stop dtmf: %s",
+            binder_radio_error_string(error));
+    } else {
+        /* Leave a short pause before the next tone */
+        GASSERT(!self->dtmf_timer_id);
+        self->dtmf_timer_id = g_timeout_add(DTMF_TONE_GAP_MS,
+            binder_voicecall_dtmf_gap_done, self);
+        return;
+    }
+
+    binder_voicecall_clear_dtmf_queue(self);
+}
+
+static
+gboolean
+binder_voicecall_dtmf_tone_done(
+    gpointer user_data)
+{
+    BinderVoiceCall* self = user_data;
+    RadioRequest* req = radio_request_new2(self->voice_g,
+        self->api->voice_stop_dtmf_req, NULL,
+        binder_voicecall_stop_dtmf_cb, NULL, self);
+
+    /*
+     * IRadio.hal:
+     * oneway stopDtmf(int32_t serial);
+     *
+     * IRadioVoice.aidl
+     * void stopDtmf(in int serial);
+     */
+    self->dtmf_timer_id = 0;
+    if (!(self->dtmf_req = radio_request_try_submit(req))) {
+        binder_voicecall_clear_dtmf_queue(self);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static
+void
+binder_voicecall_start_dtmf_cb(
+    RadioRequest* req,
+    RADIO_TX_STATUS status,
+    RADIO_RESP resp,
+    RADIO_ERROR error,
+    const GBinderReader* args,
+    gpointer user_data)
+{
+    BinderVoiceCall* self = user_data;
+
+    GASSERT(self->dtmf_req == req);
+    radio_request_unref(self->dtmf_req);
+    self->dtmf_req = NULL;
+
+    if (status != RADIO_TX_STATUS_OK) {
+        DBG_(self, "startDtmf tx failed");
+    } else if (error != RADIO_ERROR_NONE) {
+        ofono_error("failed to start dtmf: %s",
+            binder_radio_error_string(error));
+    } else {
+        /* The tone is playing, stop it after a while */
+        GASSERT(!self->dtmf_timer_id);
+        self->dtmf_timer_id = g_timeout_add(DTMF_TONE_DURATION_MS,
+            binder_voicecall_dtmf_tone_done, self);
+        return;
+    }
+
+    binder_voicecall_clear_dtmf_queue(self);
+}
+
+static
 void
 binder_voicecall_send_one_dtmf(
     BinderVoiceCall* self)
 {
-    if (!self->send_dtmf_req &&
+    if (!self->dtmf_req &&
+        !self->dtmf_timer_id &&
         !self->ext_send_dtmf_id &&
         gutil_ring_size(self->dtmf_queue) > 0) {
         char tone[2];
@@ -1612,25 +2078,29 @@ binder_voicecall_send_one_dtmf(
         self->ext_send_dtmf_id = binder_ext_call_send_dtmf(self->ext, tone,
             binder_voicecall_send_dtmf_ext_cb, NULL, self);
 
-        /* If it's not handled by the extension, revert to good old IRadio */
+        /* If it's not handled by the extension, to the default thing */
         if (!self->ext_send_dtmf_id) {
-            /* sendDtmf(int32 serial, string tones) */
-            GBinderWriter writer;
-            guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-                RADIO_VOICE_REQ_SEND_DTMF : RADIO_REQ_SEND_DTMF;
-            RadioRequest* req = radio_request_new2(self->g,
-                code, &writer,
-                binder_voicecall_send_dtmf_cb, NULL, self);
+            const BinderVoiceCallApi* api = self->api;
+            GBinderWriter args;
+            RadioRequest* req = self->use_start_stop_dtmf ?
+                radio_request_new2(self->voice_g,
+                    api->voice_start_dtmf_req, &args,
+                    binder_voicecall_start_dtmf_cb, NULL, self) :
+                radio_request_new2(self->voice_g,
+                    api->voice_send_dtmf_req, &args,
+                    binder_voicecall_send_dtmf_cb, NULL, self);
 
-            if (self->interface_aidl == RADIO_AIDL_INTERFACE_NONE) {
-                gbinder_writer_append_hidl_string_copy(&writer, tone);
-            } else {
-                gbinder_writer_append_string16(&writer, tone);
-            }
-            if (radio_request_submit(req)) {
-                self->send_dtmf_req = req;
-            } else {
-                radio_request_unref(req);
+            /*
+             * IRadio.hal:
+             * oneway sendDtmf(int32_t serial, string s);
+             * oneway startDtmf(int32_t serial, string s);
+             *
+             * IRadioVoice.aidl
+             * void sendDtmf(in int serial, in String s);
+             * void startDtmf(in int serial, in String s);
+             */
+            api->write_string_arg(&args, tone);
+            if (!(self->dtmf_req = radio_request_try_submit(req))) {
                 binder_voicecall_clear_dtmf_queue(self);
             }
         }
@@ -1691,8 +2161,7 @@ binder_voicecall_create_multiparty(
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
     BinderVoiceCallCbData* cbd = binder_voicecall_cbd_new(self, cb, data);
-    const guint32 req = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_CONFERENCE : RADIO_REQ_CONFERENCE;
+    RADIO_REQ req = self->api->voice_conference_req;
 
     if (binder_voicecall_have_ext_call(self)) {
         if (!binder_voicecall_ext_conference(self, cbd)) {
@@ -1736,9 +2205,7 @@ binder_voicecall_transfer(
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
     BinderVoiceCallCbData* cbd = binder_voicecall_cbd_new(self, cb, data);
-    const guint32 req = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_EXPLICIT_CALL_TRANSFER :
-        RADIO_REQ_EXPLICIT_CALL_TRANSFER;
+    RADIO_REQ req = self->api->voice_explicit_call_transfer_req;
 
     if (binder_voicecall_have_ext_call(self)) {
         if (!binder_voicecall_ext_transfer(self, cbd)) {
@@ -1766,19 +2233,18 @@ binder_voicecall_private_chat(
 
     /* separateConnection(int32 serial, int32 index) */
     GBinderWriter writer;
-    guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_SEPARATE_CONNECTION :
-        RADIO_REQ_SEPARATE_CONNECTION;
-    RadioRequest* req = radio_request_new2(self->g,
-        code, &writer,
-        binder_voicecall_cbd_complete, binder_voicecall_cbd_destroy, cbd);
+    RadioRequest* req = radio_request_new2(self->voice_g,
+        self->api->voice_separate_connection_req, &writer,
+        binder_voicecall_cbd_complete, binder_voicecall_cbd_destroy,
+        binder_voicecall_cbd_ref(cbd));
 
     DBG_(self, "Private chat with id %d", cid);
     gbinder_writer_append_int32(&writer, cid);
     if (radio_request_submit(req)) {
-        binder_voicecall_request_submitted(cbd);
+        binder_voicecall_radio_request_submitted(cbd);
     }
     radio_request_unref(req);
+    binder_voicecall_cbd_unref(cbd);
 }
 
 static
@@ -1815,12 +2281,12 @@ binder_voicecall_swap_with_fallback(
 
     if (binder_voicecall_have_ext_call(self)) {
         if (!binder_voicecall_ext_swap(self, cbd, flags)) {
-            DBG_(self, "%s (fallback)", radio_req_name2(self->instance, fallback));
+            DBG_(self, "%s (fallback)", REQ_NAME_(self, fallback));
             binder_voicecall_request_submit(self, fallback, cbd);
         }
     } else {
         /* Default action */
-        DBG_(self, "%s", radio_req_name2(self->instance, fallback));
+        DBG_(self, "%s", REQ_NAME_(self, fallback));
         binder_voicecall_request_submit(self, fallback, cbd);
     }
     binder_voicecall_cbd_unref(cbd);
@@ -1834,11 +2300,9 @@ binder_voicecall_swap_without_accept(
     void* data)
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
-    guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_SWITCH_WAITING_OR_HOLDING_AND_ACTIVE :
-        RADIO_REQ_SWITCH_WAITING_OR_HOLDING_AND_ACTIVE;
+
     binder_voicecall_swap_with_fallback(vc, BINDER_EXT_CALL_SWAP_NO_FLAGS,
-        code, cb, data);
+        self->api->voice_switch_waiting_or_holding_and_active_req, cb, data);
 }
 
 static
@@ -1849,11 +2313,30 @@ binder_voicecall_hold_all_active(
     void* data)
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
-    guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_SWITCH_WAITING_OR_HOLDING_AND_ACTIVE :
-        RADIO_REQ_SWITCH_WAITING_OR_HOLDING_AND_ACTIVE;
+
+    DBG_(self, "");
+    #pragma message("TODO: Revisit binder_voicecall_hold_all_active")
     binder_voicecall_swap_with_fallback(vc, BINDER_EXT_CALL_SWAP_NO_FLAGS,
-        code, cb, data);
+        self->api->voice_switch_waiting_or_holding_and_active_req, cb, data);
+}
+
+static
+void
+binder_voicecall_mark_local_release(
+    BinderVoiceCall* self,
+    enum ofono_call_status status)
+{
+    GSList* l;
+
+    for (l = self->calls; l; l = l->next) {
+        const BinderVoiceCallInfo* call = l->data;
+        const guint id = call->oc.id;
+
+        if (call->oc.status == status &&
+            !gutil_int_array_contains(self->local_release_ids, id)) {
+            gutil_int_array_append(self->local_release_ids, id);
+        }
+    }
 }
 
 static
@@ -1864,11 +2347,11 @@ binder_voicecall_release_all_active(
     void* data)
 {
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
-    guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_HANGUP_FOREGROUND_RESUME_BACKGROUND :
-        RADIO_REQ_HANGUP_FOREGROUND_RESUME_BACKGROUND;
+
+    DBG_(self, "");
+    binder_voicecall_mark_local_release(self, OFONO_CALL_STATUS_ACTIVE);
     binder_voicecall_swap_with_fallback(vc, BINDER_EXT_CALL_SWAP_FLAG_HANGUP,
-        code, cb, data);
+        self->api->voice_hangup_foreground_resume_background_req, cb, data);
 }
 
 static
@@ -1901,15 +2384,11 @@ binder_voicecall_hangup_with_fallback(
 
                 if (call->ext) {
                     DBG_(self, "hanging up ext call id %u", id);
-                    if (binder_ext_call_hangup(call->ext, id, reason,
-                        BINDER_EXT_CALL_HANGUP_NO_FLAGS,
-                        binder_voicecall_cbd_ext_complete,
-                        binder_voicecall_cbd_destroy, cbd)) {
-                        binder_voicecall_request_submitted(cbd);
+                    if (binder_voicecall_ext_hangup(self, call, reason, cbd)) {
                         continue;
                     }
                 } else {
-                    DBG_(self, "%s %u", radio_req_name2(self->instance, fallback), id);
+                    DBG_(self, "%s %u", REQ_NAME_(self, fallback), id);
                 }
 
                 /* Request wasn't submitted - will use the fallback */
@@ -1918,11 +2397,11 @@ binder_voicecall_hangup_with_fallback(
         }
 
         if (use_fallback || !cbd->pending_call_count) {
-            DBG_(self, "%s", radio_req_name2(self->instance, fallback));
+            DBG_(self, "%s", REQ_NAME_(self, fallback));
             binder_voicecall_request_submit(self, fallback, cbd);
         }
     } else {
-        DBG_(self, "%s", radio_req_name2(self->instance, fallback));
+        DBG_(self, "%s", REQ_NAME_(self, fallback));
         binder_voicecall_request_submit(self, fallback, cbd);
     }
     binder_voicecall_cbd_unref(cbd);
@@ -1935,15 +2414,19 @@ binder_voicecall_release_all_held(
     ofono_voicecall_cb_t cb,
     void* data)
 {
-    DBG__(vc, "");
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
-    guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_HANGUP_WAITING_OR_BACKGROUND :
-        RADIO_REQ_HANGUP_WAITING_OR_BACKGROUND;
+    /* A waiting call gets released instead of the held ones */
+    const enum ofono_call_status released =
+        binder_voicecall_find_call_with_status(self,
+        OFONO_CALL_STATUS_WAITING) ? OFONO_CALL_STATUS_WAITING :
+        OFONO_CALL_STATUS_HELD;
+
+    DBG_(self, "");
+    binder_voicecall_mark_local_release(self, released);
     binder_voicecall_hangup_with_fallback(vc,
         binder_voicecall_hangup_filter_held,
         BINDER_EXT_CALL_HANGUP_REJECT,
-        code, cb, data);
+        self->api->voice_hangup_waiting_or_background_req, cb, data);
 }
 
 static
@@ -1953,14 +2436,13 @@ binder_voicecall_set_udub(
     ofono_voicecall_cb_t cb,
     void* data)
 {
-    DBG__(vc, "");
     BinderVoiceCall* self = binder_voicecall_get_data(vc);
-    guint32 code = self->interface_aidl == RADIO_VOICE_INTERFACE ?
-        RADIO_VOICE_REQ_REJECT_CALL : RADIO_REQ_REJECT_CALL;
+
+    DBG_(self, "");
     binder_voicecall_hangup_with_fallback(vc,
         binder_voicecall_hangup_filter_incoming_waiting,
         BINDER_EXT_CALL_HANGUP_REJECT,
-        code, cb, data);
+        self->api->voice_reject_call_req, cb, data);
 }
 
 static
@@ -1968,21 +2450,20 @@ void
 binder_voicecall_enable_supp_svc(
     BinderVoiceCall* self)
 {
-    GBinderWriter writer;
-    RadioRequest* req;
+    GBinderWriter args;
+    RadioRequest* req = radio_request_new2(self->network_g,
+        self->api->network_set_supp_service_notifications_req, &args,
+        NULL, NULL, NULL);
 
-    if (self->interface_aidl == RADIO_AIDL_INTERFACE_NONE) {
-        req = radio_request_new2(self->g,
-            RADIO_REQ_SET_SUPP_SERVICE_NOTIFICATIONS, &writer,
-            NULL, NULL, NULL);
-    } else {
-        req = radio_request_new(self->network_client,
-            RADIO_NETWORK_REQ_SET_SUPP_SERVICE_NOTIFICATIONS, &writer,
-            NULL, NULL, NULL);
-    }
+    /*
+     * IRadio.hal:
+     * oneway setSuppServiceNotifications(int32_t serial, bool enable);
+     *
+     * IRadioNetwork.aidl:
+     * void setSuppServiceNotifications(in int serial, in boolean enable);
+     */
+    gbinder_writer_append_bool(&args, TRUE);
 
-    /* setSuppServiceNotifications(int32 serial, bool enable); */
-    gbinder_writer_append_bool(&writer, TRUE);
     radio_request_set_timeout(req, VOICECALL_BLOCK_TIMEOUT_MS);
     radio_request_set_blocking(req, TRUE);
     radio_request_submit(req);
@@ -2001,7 +2482,15 @@ binder_voicecall_ringback_tone_event(
     GBinderReader reader;
     gboolean start;
 
-    /* indicateRingbackTone(RadioIndicationType, bool start) */
+   /*
+    * IRadioIndication.hal:
+    * oneway indicateRingbackTone(RadioIndicationType type,
+    *     bool start);
+    *
+    * IRadioVoiceIndication.aidl:
+    * oneway void indicateRingbackTone(in RadioIndicationType type,
+    *     in boolean start);
+    */
     gbinder_reader_copy(&reader, args);
     if (gbinder_reader_read_bool(&reader, &start)) {
         DBG_(self, "play ringback tone: %d", start);
@@ -2019,58 +2508,21 @@ binder_voicecall_ecclist_changed(
 {
     BinderVoiceCall* self = user_data;
     GBinderReader reader;
+    char** ecclist;
 
+    /*
+     * 1.4/IRadioIndication.hal:
+     * oneway currentEmergencyNumberList(RadioIndicationType type,
+     *     vec<EmergencyNumber> emergencyNumberList);
+     *
+     * IRadioVoiceIndication.aidl:
+     * void currentEmergencyNumberList(in RadioIndicationType type,
+     *     in EmergencyNumber[] emergencyNumberList);
+     */
     gbinder_reader_copy(&reader, args);
-    if (self->interface_aidl == RADIO_AIDL_INTERFACE_NONE) {
-        /* currentEmergencyNumberList(RadioIndicationType,vec<EmergencyNumber>); */
-        gsize count = 0;
-        const char** en_list = NULL;
-        const RadioEmergencyNumber* list;
-        list = gbinder_reader_read_hidl_type_vec(&reader,
-            RadioEmergencyNumber, &count);
-
-        DBG_(self, "%zu emergency number(s)", count);
-        if (count) {
-            guint i;
-
-            en_list = g_new0(const char*, count + 1);
-            for (i = 0; i < count; i++) {
-                en_list[i] = list[i].number.data.str;
-                DBG("%s", en_list[i]);
-            }
-        }
-        ofono_voicecall_en_list_notify(self->vc, (char**) en_list);
-        g_free(en_list);
-    } else {
-        /* currentEmergencyNumberList(RadioIndicationType,EmergencyNumber[]); */
-        gint32 count = 0;
-        gbinder_reader_read_int32(&reader, &count);
-        char** en_list = NULL;
-
-        DBG_(self, "%zu emergency number(s)", count);
-        if (count) {
-            guint i;
-
-            en_list = g_new0(char*, count + 1);
-            for (i = 0; i < count; i++) {
-                gsize data_read;
-                gsize parcel_size = binder_read_parcelable_size(&reader);
-                gsize initial_size = gbinder_reader_bytes_read(&reader);
-
-                en_list[i] = gbinder_reader_read_string16(&reader);
-
-                // Ignore rest of values for now
-                data_read = gbinder_reader_bytes_read(&reader) - initial_size;
-                while (data_read < parcel_size) {
-                    gbinder_reader_read_uint32(&reader, NULL);
-                    data_read += sizeof(guint32);
-                }
-                DBG("%s", en_list[i]);
-            }
-        }
-        ofono_voicecall_en_list_notify(self->vc, (char**) en_list);
-        g_strfreev(en_list);
-    }
+    ecclist = self->api->read_ecclist(self, &reader);
+    ofono_voicecall_en_list_notify(self->vc, ecclist);
+    g_strfreev(ecclist);
 }
 
 static
@@ -2089,11 +2541,22 @@ binder_voicecall_ext_calls_changed(
         const BinderExtCallInfo* call = *ptr++;
 
         /* We don't report multiparty calls to the core */
-        if (!(call->flags & BINDER_EXT_CALL_FLAG_MPTY)) {
+        if (!(call->flags & BINDER_EXT_CALL_FLAG_MPTY) &&
+            !gutil_int_array_contains(self->srvcc_ids, (int)call->call_id)) {
             list = g_slist_insert_sorted(list,
                 binder_voicecall_info_ext_new(call, ext),
                 binder_voicecall_info_compare);
         }
+    }
+    binder_voicecall_srvcc_forget_ids(self);
+
+    /*
+     * During an SRVCC, the calls that ext lets go of have moved to
+     * IRadio, even if IRadio hasn't said that it's done yet
+     */
+    if (self->srvcc_started &&
+        binder_voicecall_srvcc_move_calls(self, list)) {
+        binder_voicecall_clcc_poll(self);
     }
 
     /* Merge the IRadio calls back into the list */
@@ -2129,11 +2592,25 @@ binder_voicecall_ext_call_disconnected(
 
 static
 void
+binder_voicecall_ext_call_ringback_tone(
+    BinderExtCall* ext,
+    gboolean start,
+    void* user_data)
+{
+    BinderVoiceCall* self = user_data;
+
+    DBG_(self, "play ringback tone: %d", start);
+    ofono_voicecall_ringback_tone_notify(self->vc, start);
+}
+
+static
+void
 binder_voicecall_register(
     gpointer user_data)
 {
     BinderVoiceCall* self = user_data;
-    RadioClient* client = self->g->client;
+    RadioClient* voice_client = self->voice_g->client;
+    const BinderVoiceCallApi* api = self->api;
 
     ofono_voicecall_register(self->vc);
 
@@ -2143,58 +2620,43 @@ binder_voicecall_register(
     /* Request supplementary service notifications*/
     binder_voicecall_enable_supp_svc(self);
 
-    if (self->interface_aidl == RADIO_AIDL_INTERFACE_NONE) {
-        /* Unsol when call state changes */
-        self->radio_event[VOICECALL_EVENT_CALL_STATE_CHANGED] =
-            radio_client_add_indication_handler(client,
-                RADIO_IND_CALL_STATE_CHANGED,
-                binder_voicecall_call_state_changed_event, self);
+    /* Unsol when call state changes */
+    self->voice_event[VOICECALL_EVENT_CALL_STATE_CHANGED] =
+        radio_client_add_indication_handler(voice_client,
+            api->voice_call_state_changed_ind,
+            binder_voicecall_call_state_changed_event, self);
 
-        /* Unsol when call set in hold */
-        self->radio_event[VOICECALL_EVENT_SUPP_SVC_NOTIFICATION] =
-            radio_client_add_indication_handler(client,
-                RADIO_IND_SUPP_SVC_NOTIFY,
-                binder_voicecall_hidl_supp_svc_notification, self);
+    /* SRVCC moves IMS calls to IRadio */
+    self->voice_event[VOICECALL_EVENT_SRVCC_STATE] =
+        radio_client_add_indication_handler(voice_client,
+            api->voice_srvcc_state_notify_ind,
+            binder_voicecall_srvcc_state_event, self);
 
-        /* Register for ringback tone notifications */
-        self->radio_event[VOICECALL_EVENT_RINGBACK_TONE] =
-            radio_client_add_indication_handler(client,
-                RADIO_IND_INDICATE_RINGBACK_TONE,
-                binder_voicecall_ringback_tone_event, self);
+    /* Register for ringback tone notifications */
+    self->voice_event[VOICECALL_EVENT_RINGBACK_TONE] =
+        radio_client_add_indication_handler(voice_client,
+            api->voice_indicate_ringback_tone_ind,
+            binder_voicecall_ringback_tone_event, self);
 
-        /*
-         * This one is IRadio 1.4 specific and we won't actually receive
-         * it unless IRadio 1.4 is actually in use. It's OK to register
-         * the handler unconditionally, though.
-         */
-        self->radio_event[VOICECALL_EVENT_ECCLIST_CHANGED] =
-            radio_client_add_indication_handler(client,
-                RADIO_IND_CURRENT_EMERGENCY_NUMBER_LIST,
-                binder_voicecall_ecclist_changed, self);
-    } else {
-        /* Unsol when call state changes */
-        self->radio_event[VOICECALL_EVENT_CALL_STATE_CHANGED] =
-            radio_client_add_indication_handler(client,
-                RADIO_VOICE_IND_CALL_STATE_CHANGED,
-                binder_voicecall_call_state_changed_event, self);
+    /* Register for emergency number list notifications */
+    self->voice_event[VOICECALL_EVENT_ECCLIST_CHANGED] =
+        radio_client_add_indication_handler(voice_client,
+            api->voice_current_emergency_number_list_ind,
+            binder_voicecall_ecclist_changed, self);
 
-        /* Unsol when call set in hold */
-        self->network_supp_svc_notify_id =
-            radio_client_add_indication_handler(self->network_client,
-                RADIO_NETWORK_IND_SUPP_SVC_NOTIFY,
-                binder_voicecall_aidl_supp_svc_notification, self);
+    /* Unsol when call set in hold */
+    if (api->voice_supp_svc_notify_ind) {
+        self->voice_event[VOICECALL_EVENT_SUPP_SVC_NOTIFICATION] =
+            radio_client_add_indication_handler(voice_client,
+                api->voice_supp_svc_notify_ind,
+                binder_voicecall_supp_svc_notification_cb, self);
+    }
 
-        /* Register for ringback tone notifications */
-        self->radio_event[VOICECALL_EVENT_RINGBACK_TONE] =
-            radio_client_add_indication_handler(client,
-                RADIO_VOICE_IND_INDICATE_RINGBACK_TONE,
-                binder_voicecall_ringback_tone_event, self);
-
-        /* Register for emergency number list notifications */
-        self->radio_event[VOICECALL_EVENT_ECCLIST_CHANGED] =
-            radio_client_add_indication_handler(client,
-                RADIO_VOICE_IND_CURRENT_EMERGENCY_NUMBER_LIST,
-                binder_voicecall_ecclist_changed, self);
+    if (api->network_supp_svc_notify_ind) {
+        self->network_event[VOICECALL_NETWORK_EVENT_SUPP_SVC_NOTIFICATION] =
+            radio_client_add_indication_handler(self->network_g->client,
+                api->network_supp_svc_notify_ind,
+                binder_voicecall_supp_svc_notification_cb, self);
     }
 
     /* Register extension event handlers if there is an extension */
@@ -2208,6 +2670,9 @@ binder_voicecall_register(
         self->ext_event[VOICECALL_EXT_CALL_SUPP_SVC_NOTIFICATION] =
             binder_ext_call_add_ssn_handler(self->ext,
                 binder_voicecall_ext_supp_svc_notification, self);
+        self->ext_event[VOICECALL_EXT_CALL_RINGBACK_TONE] =
+            binder_ext_call_add_ringback_tone_handler(self->ext,
+                binder_voicecall_ext_call_ringback_tone, self);
     }
 }
 
@@ -2221,19 +2686,25 @@ binder_voicecall_probe(
     BinderModem* modem = binder_modem_get_data(data);
     BinderVoiceCall* self = g_new0(BinderVoiceCall, 1);
     const BinderSlotConfig* cfg = &modem->config;
+    RadioClient* voice_client = modem->clients.voice_client;
+    const BinderVoiceCallApi* api =
+        radio_client_aidl_interface(voice_client) == RADIO_VOICE_INTERFACE ?
+        &binder_voicecall_api_aidl : &binder_voicecall_api_hidl;
 
     self->log_prefix = binder_dup_prefix(modem->log_prefix);
-    DBG_(self, "");
+    DBG_(self, "%s api", api->name);
 
     self->vc = vc;
+    self->api = api;
     self->dtmf_queue = gutil_ring_new();
-    self->instance = radio_instance_ref(modem->instance);
-    self->g = radio_request_group_new(modem->voice_client); /* Keeps ref to client */
-    self->network_client = radio_client_ref(modem->network_client);
-    self->interface_aidl = radio_client_aidl_interface(modem->voice_client);
+    self->use_start_stop_dtmf = cfg->use_start_stop_dtmf;
+    self->voice_g = radio_request_group_new(voice_client);
+    self->network_g = radio_request_group_new(modem->clients.network_client);
     self->local_hangup_reasons = gutil_ints_ref(cfg->local_hangup_reasons);
     self->remote_hangup_reasons = gutil_ints_ref(cfg->remote_hangup_reasons);
     self->local_release_ids = gutil_int_array_new();
+    self->dial_ids = gutil_int_array_new();
+    self->srvcc_ids = gutil_int_array_new();
     self->idleq = gutil_idle_queue_new();
     self->ims_reg = binder_ims_reg_ref(modem->ims);
 
@@ -2260,26 +2731,47 @@ binder_voicecall_remove(
     DBG_(self, "");
     g_slist_free_full(self->calls, binder_voicecall_info_free);
 
-    radio_request_drop(self->send_dtmf_req);
+    gutil_source_remove(self->dtmf_timer_id);
+    gutil_source_remove(self->clcc_defer_id);
+    radio_request_drop(self->dtmf_req);
     radio_request_drop(self->clcc_poll_req);
-    radio_client_remove_all_handlers(self->g->client, self->radio_event);
-    radio_request_group_cancel(self->g);
-    radio_request_group_unref(self->g);
-    radio_client_remove_handler(self->network_client,
-        self->network_supp_svc_notify_id);
-    radio_client_unref(self->network_client);
-    radio_instance_unref(self->instance);
+
+    radio_client_remove_all_handlers(self->voice_g->client,
+        self->voice_event);
+    radio_request_group_cancel(self->voice_g);
+    radio_request_group_unref(self->voice_g);
+
+    radio_client_remove_all_handlers(self->network_g->client,
+        self->network_event);
+    radio_request_group_cancel(self->network_g);
+    radio_request_group_unref(self->network_g);
 
     gutil_ring_unref(self->dtmf_queue);
     gutil_ints_unref(self->local_hangup_reasons);
     gutil_ints_unref(self->remote_hangup_reasons);
     gutil_int_array_free(self->local_release_ids, TRUE);
+    gutil_int_array_free(self->dial_ids, TRUE);
+    gutil_source_remove(self->dial_timeout_id);
+    gutil_int_array_free(self->srvcc_ids, TRUE);
     gutil_idle_queue_free(self->idleq);
 
     if (self->ext) {
+        GSList* hangups = self->ext_hangups;
+        GSList* l;
+
         binder_ext_call_remove_all_handlers(self->ext, self->ext_event);
         binder_ext_call_cancel(self->ext, self->ext_send_dtmf_id);
         binder_ext_call_cancel(self->ext, self->ext_req_id);
+
+        /* Cancelling the request frees it */
+        self->ext_hangups = NULL;
+        for (l = hangups; l; l = l->next) {
+            BinderVoiceCallExtHangup* hangup = l->data;
+
+            hangup->self = NULL;
+            binder_ext_call_cancel(self->ext, hangup->id);
+        }
+        g_slist_free(hangups);
         binder_ext_call_unref(self->ext);
     }
 
@@ -2289,6 +2781,488 @@ binder_voicecall_remove(
 
     ofono_voicecall_set_data(vc, NULL);
 }
+
+/*==========================================================================*
+ * HIDL API flavor
+ *==========================================================================*/
+
+static
+void
+binder_voicecall_api_handle_supp_svc_notify_hidl(
+    BinderVoiceCall* self,
+    GBinderReader* reader)
+{
+    const RadioSuppSvcNotification* ssn =
+        gbinder_reader_read_hidl_struct(reader, RadioSuppSvcNotification);
+
+    if (ssn) {
+        binder_voicecall_supp_svc_notification(self, ssn->isMT, ssn->code,
+            ssn->index, ssn->type, ssn->number.data.str);
+    }
+}
+
+static
+void
+binder_voicecall_api_write_dial_args_hidl(
+    GBinderWriter* writer,
+    const char* address,
+    int clir)
+{
+    /* dial(int32 serial, Dial dialInfo) */
+    GBinderParent parent;
+    RadioDial* dialInfo = gbinder_writer_new0(writer, RadioDial);
+
+    /* Prepare the Dial structure */
+    dialInfo->clir = clir;
+    binder_copy_hidl_string(writer, &dialInfo->address, address);
+
+    /* Write the parent structure */
+    parent.index = gbinder_writer_append_buffer_object(writer, dialInfo,
+        sizeof(*dialInfo));
+
+    /* Write the string data */
+    binder_append_hidl_string_data(writer, dialInfo, address, parent.index);
+
+    /* UUS information is empty but we still need to write a buffer */
+    parent.offset = G_STRUCT_OFFSET(RadioDial, uusInfo.data.ptr);
+    gbinder_writer_append_buffer_object_with_parent(writer, NULL, 0, &parent);
+}
+
+static
+guint
+binder_voicecall_api_read_last_call_fail_cause_hidl(
+    GBinderReader* reader)
+{
+    gint32 cause_code = 0;
+    const RadioLastCallFailCauseInfo* info =
+        gbinder_reader_read_hidl_struct(reader, RadioLastCallFailCauseInfo);
+
+    if (info) {
+        if (info->vendorCause.len) {
+            DBG("%s", info->vendorCause.data.str);
+        }
+        cause_code = info->causeCode;
+    }
+    return cause_code;
+}
+
+static
+BinderVoiceCallInfo*
+binder_voicecall_info_new_hidl(
+    const RadioCall* rc)
+{
+    BinderVoiceCallInfo* call = g_slice_new0(BinderVoiceCallInfo);
+    struct ofono_call* oc = &call->oc;
+
+    ofono_call_init(oc);
+
+    oc->status = rc->state;
+    oc->id = rc->index;
+    oc->direction = rc->isMT ?
+        OFONO_CALL_DIRECTION_MOBILE_TERMINATED :
+        OFONO_CALL_DIRECTION_MOBILE_ORIGINATED;
+    oc->type = rc->isVoice ?
+        OFONO_CALL_MODE_VOICE :
+        OFONO_CALL_MODE_UNKNOWN;
+    if (rc->name.len) {
+        g_strlcpy(oc->name, rc->name.data.str, OFONO_MAX_CALLER_NAME_LENGTH);
+    }
+    oc->phone_number.type = rc->toa;
+    if (rc->number.len) {
+        oc->clip_validity = OFONO_CLIP_VALIDITY_VALID;
+        g_strlcpy(oc->phone_number.number, rc->number.data.str,
+            OFONO_MAX_PHONE_NUMBER_LENGTH);
+    } else {
+        oc->clip_validity = OFONO_CLIP_VALIDITY_NOT_AVAILABLE;
+    }
+
+    DBG("[id=%d,status=%d,type=%d,number=%s,name=%s]", oc->id,
+        oc->status, oc->type, oc->phone_number.number, oc->name);
+
+    return call;
+}
+
+static
+GSList*
+binder_voicecall_api_read_call_list_hidl(
+    GBinderReader* reader,
+    RADIO_RESP resp)
+{
+    GSList* list = NULL;
+    gsize i, count;
+
+    /*
+     * 1.0/IRadioResponse.hal:
+     * oneway getCurrentCallsResponse(RadioResponseInfo info, vec<Call> calls);
+     *
+     * 1.2/IRadioResponse.hal:
+     * oneway getCurrentCallsResponse_1_2(RadioResponseInfo info,
+     *     vec<Call> calls);
+     */
+    if (resp == RADIO_RESP_GET_CURRENT_CALLS) {
+        const RadioCall* calls = gbinder_reader_read_hidl_type_vec(reader,
+            RadioCall, &count);
+
+        if (calls) {
+            for (i = 0; i < count; i++) {
+                list = g_slist_append(list,
+                    binder_voicecall_info_new_hidl(calls + i));
+            }
+        }
+    } else if (resp == RADIO_RESP_GET_CURRENT_CALLS_1_2) {
+        const RadioCall_1_2* calls = gbinder_reader_read_hidl_type_vec(reader,
+            RadioCall_1_2, &count);
+
+        if (calls) {
+            for (i = 0; i < count; i++) {
+                list = g_slist_append(list,
+                    binder_voicecall_info_new_hidl(&calls[i].base));
+            }
+        }
+    } else {
+        ofono_error("Unexpected getCurrentCalls response %d", resp);
+    }
+
+    return list;
+}
+
+static
+char**
+binder_voicecall_api_read_ecclist_hidl(
+    BinderVoiceCall* self,
+    GBinderReader* reader)
+{
+    char** ecclist = NULL;
+    gsize count = 0;
+    const RadioEmergencyNumber* list =
+        gbinder_reader_read_hidl_type_vec(reader,
+            RadioEmergencyNumber, &count);
+
+    DBG_(self, "%u emergency number(s)", (guint) count);
+    if (count) {
+        char** ptr = ecclist = g_new(char*, count + 1);
+        guint i;
+
+        for (i = 0; i < count; i++, ptr++) {
+            *ptr = g_strdup(list[i].number.data.str);
+            DBG("  %s", *ptr);
+        }
+
+        *ptr = NULL;
+    }
+    return ecclist;
+}
+
+static const BinderVoiceCallApi binder_voicecall_api_hidl = {
+    "hidl",
+    binder_write_string_arg_hidl,
+    RADIO_IND_CALL_STATE_CHANGED,
+    RADIO_IND_INDICATE_RINGBACK_TONE,
+    RADIO_IND_CURRENT_EMERGENCY_NUMBER_LIST,
+    RADIO_IND_SUPP_SVC_NOTIFY,
+    RADIO_IND_NONE,
+    binder_voicecall_api_handle_supp_svc_notify_hidl,
+    RADIO_REQ_SET_SUPP_SERVICE_NOTIFICATIONS,
+    RADIO_REQ_DIAL,
+    binder_voicecall_api_write_dial_args_hidl,
+    RADIO_REQ_ACCEPT_CALL,
+    RADIO_REQ_REJECT_CALL,
+    RADIO_REQ_HANGUP,
+    RADIO_REQ_CONFERENCE,
+    RADIO_REQ_EXPLICIT_CALL_TRANSFER,
+    RADIO_REQ_SEPARATE_CONNECTION,
+    RADIO_REQ_SWITCH_WAITING_OR_HOLDING_AND_ACTIVE,
+    RADIO_REQ_HANGUP_FOREGROUND_RESUME_BACKGROUND,
+    RADIO_REQ_HANGUP_WAITING_OR_BACKGROUND,
+    RADIO_REQ_SEND_DTMF,
+    RADIO_REQ_START_DTMF,
+    RADIO_REQ_STOP_DTMF,
+    RADIO_REQ_GET_LAST_CALL_FAIL_CAUSE,
+    binder_voicecall_api_read_last_call_fail_cause_hidl,
+    RADIO_REQ_GET_CURRENT_CALLS,
+    binder_voicecall_api_read_call_list_hidl,
+    binder_voicecall_api_read_ecclist_hidl,
+    RADIO_IND_SRVCC_STATE_NOTIFY
+};
+
+/*==========================================================================*
+ * AIDL API flavor
+ *==========================================================================*/
+
+static
+void
+binder_voicecall_api_handle_supp_svc_notify_aidl(
+    BinderVoiceCall* self,
+    GBinderReader* reader)
+{
+    GBinderReader parcel;
+
+    /*
+     * package android.hardware.radio.network;
+     * parcelable SuppSvcNotification {
+     *   boolean isMT;
+     *   int code;
+     *   int index;
+     *   int type;
+     *   String number;
+     * }
+     */
+    if (gbinder_reader_start_parcelable(reader, &parcel, NULL)) {
+        gboolean isMT;
+        gint32 code, index, type;
+        char* number;
+
+        if (gbinder_reader_read_bool(&parcel, &isMT) &&
+            gbinder_reader_read_int32(&parcel, &code) &&
+            gbinder_reader_read_int32(&parcel, &index) &&
+            gbinder_reader_read_int32(&parcel, &type) &&
+            gbinder_reader_read_nullable_string16(&parcel, &number)) {
+            binder_voicecall_supp_svc_notification(self, isMT, code, index,
+                type, number);
+            g_free(number);
+        }
+        gbinder_reader_finish_parcelable(&parcel);
+    }
+}
+
+static
+void
+binder_voicecall_api_write_dial_args_aidl(
+    GBinderWriter* writer,
+    const char* address,
+    int clir)
+{
+    GBinderWriter parcel;
+
+    /*
+     * package android.hardware.radio.voice;
+     * parcelable Dial {
+     *   String address;
+     *   int clir;
+     *   UusInfo[] uusInfo;
+     * }
+     *
+     * dial(in int serial, in Dial dialInfo)
+     */
+    gbinder_writer_start_parcelable(writer, &parcel);
+    gbinder_writer_append_string16(&parcel, address);
+    gbinder_writer_append_int32(&parcel, clir);
+    gbinder_writer_append_int32(&parcel, 0); /* no uusInfo */
+    gbinder_writer_finish_parcelable(&parcel);
+}
+
+static
+guint
+binder_voicecall_api_read_last_call_fail_cause_aidl(
+    GBinderReader* reader)
+{
+    gint32 cause_code = 0;
+    GBinderReader parcel;
+
+    /*
+     * package android.hardware.radio.voice;
+     * parcelable LastCallFailCauseInfo {
+     *   LastCallFailCause causeCode;
+     *   String vendorCause;
+     * }
+     */
+    if (gbinder_reader_start_parcelable(reader, &parcel, NULL)) {
+        if (gbinder_reader_read_int32(&parcel, &cause_code)) {
+            char* vendor_cause = gbinder_reader_read_string16(&parcel);
+
+            if (vendor_cause) {
+                DBG("%s", vendor_cause);
+                g_free(vendor_cause);
+            }
+        }
+        gbinder_reader_finish_parcelable(&parcel);
+    }
+    return cause_code;
+}
+
+static
+BinderVoiceCallInfo*
+binder_voicecall_info_new_aidl(
+    GBinderReader* reader)
+{
+    BinderVoiceCallInfo* call = NULL;
+    GBinderReader parcel;
+
+    /*
+     * package android.hardware.radio.voice;
+     * parcelable Call {
+     *   int state;
+     *   int index;
+     *   int toa;
+     *   boolean isMpty;
+     *   boolean isMT;
+     *   byte als;
+     *   boolean isVoice;
+     *   boolean isVoicePrivacy;
+     *   String number;
+     *   int numberPresentation;
+     *   String name;
+     *   int namePresentation;
+     *   android.hardware.radio.voice.UusInfo[] uusInfo;
+     *   android.hardware.radio.voice.AudioQuality audioQuality;
+     *   String forwardedNumber;
+     * }
+     */
+    if (gbinder_reader_start_parcelable(reader, &parcel, NULL)) {
+        gint32 state, index, toa, numberPresentation;
+        gboolean isMpty, isMT, isVoice, isVoicePrivacy;
+        gint8 als;
+        char* number = NULL;
+        char* name = NULL;
+
+        if (gbinder_reader_read_int32(&parcel, &state) &&
+            gbinder_reader_read_int32(&parcel, &index) &&
+            gbinder_reader_read_int32(&parcel, &toa) &&
+            gbinder_reader_read_bool(&parcel, &isMpty) &&
+            gbinder_reader_read_bool(&parcel, &isMT) &&
+            gbinder_reader_read_int8(&parcel, &als) &&
+            gbinder_reader_read_bool(&parcel, &isVoice) &&
+            gbinder_reader_read_bool(&parcel, &isVoicePrivacy) &&
+            gbinder_reader_read_nullable_string16(&parcel, &number) &&
+            gbinder_reader_read_int32(&parcel, &numberPresentation) &&
+            gbinder_reader_read_nullable_string16(&parcel, &name)) {
+            struct ofono_call* oc;
+
+            call = g_slice_new0(BinderVoiceCallInfo);
+            oc = &call->oc;
+            ofono_call_init(oc);
+
+            oc->id = index;
+            oc->status = state;
+            oc->direction = isMT ?
+                OFONO_CALL_DIRECTION_MOBILE_TERMINATED :
+                OFONO_CALL_DIRECTION_MOBILE_ORIGINATED;
+            oc->type =  isVoice ?
+                OFONO_CALL_MODE_VOICE :
+                OFONO_CALL_MODE_UNKNOWN;
+
+            oc->phone_number.type = toa;
+            if (number && strlen(number)) {
+                oc->clip_validity = OFONO_CLIP_VALIDITY_VALID;
+                g_strlcpy(oc->phone_number.number, number,
+                    OFONO_MAX_PHONE_NUMBER_LENGTH);
+            } else {
+                oc->clip_validity = OFONO_CLIP_VALIDITY_NOT_AVAILABLE;
+            }
+
+            if (name) {
+                g_strlcpy(oc->name, name, OFONO_MAX_CALLER_NAME_LENGTH);
+            }
+
+            DBG("[id=%d,status=%d,type=%d,number=%s,name=%s]", oc->id,
+                oc->status, oc->type, oc->phone_number.number, oc->name);
+        }
+        g_free(name);
+        g_free(number);
+        gbinder_reader_finish_parcelable(&parcel);
+    }
+    return call;
+}
+
+static
+GSList*
+binder_voicecall_api_read_call_list_aidl(
+    GBinderReader* reader,
+    RADIO_RESP resp)
+{
+    guint i, count = 0;
+    GSList* list = NULL;
+
+    /*
+     * IRadioVoiceResponse.aidl:
+     * void getCurrentCallsResponse(in RadioResponseInfo info, in Call[] calls);
+     */
+    binder_read_array_count(reader, &count);
+    for (i = 0; i < count; i++) {
+        BinderVoiceCallInfo* call = binder_voicecall_info_new_aidl(reader);
+
+        if (call) {
+            list = g_slist_append(list, call);
+        }
+    }
+
+    return list;
+}
+
+static
+char**
+binder_voicecall_api_read_ecclist_aidl(
+    BinderVoiceCall* self,
+    GBinderReader* reader)
+{
+    char** ecclist = NULL;
+    guint count;
+
+    if (binder_read_array_count(reader, &count)) {
+        char** ptr = ecclist = g_new(char*, count + 1);
+        guint i;
+
+        /*
+         * package android.hardware.radio.voice;
+         * parcelable EmergencyNumber {
+         *   String number;
+         *   String mcc;
+         *   String mnc;
+         *   int categories;
+         *   String[] urns;
+         *   int sources;
+         * }
+         */
+        DBG_(self, "%u emergency number(s)", count);
+        for (i = 0; i < count; i++) {
+            GBinderReader en;
+
+            if (gbinder_reader_start_parcelable(reader, &en, NULL)) {
+                char* number = gbinder_reader_read_string16(&en);
+
+                if (number) {
+                    DBG("  %s", number);
+                    *ptr++ = number;
+                }
+                gbinder_reader_finish_parcelable(&en);
+            }
+        }
+        *ptr = NULL;
+    }
+    return ecclist;
+}
+
+static const BinderVoiceCallApi binder_voicecall_api_aidl = {
+    "aidl",
+    binder_write_string_arg_aidl,
+    RADIO_VOICE_IND_CALL_STATE_CHANGED,
+    RADIO_VOICE_IND_INDICATE_RINGBACK_TONE,
+    RADIO_VOICE_IND_CURRENT_EMERGENCY_NUMBER_LIST,
+    RADIO_IND_NONE,
+    RADIO_NETWORK_IND_SUPP_SVC_NOTIFY,
+    binder_voicecall_api_handle_supp_svc_notify_aidl,
+    RADIO_NETWORK_REQ_SET_SUPP_SERVICE_NOTIFICATIONS,
+    RADIO_VOICE_REQ_DIAL,
+    binder_voicecall_api_write_dial_args_aidl,
+    RADIO_VOICE_REQ_ACCEPT_CALL,
+    RADIO_VOICE_REQ_REJECT_CALL,
+    RADIO_VOICE_REQ_HANGUP,
+    RADIO_VOICE_REQ_CONFERENCE,
+    RADIO_VOICE_REQ_EXPLICIT_CALL_TRANSFER,
+    RADIO_VOICE_REQ_SEPARATE_CONNECTION,
+    RADIO_VOICE_REQ_SWITCH_WAITING_OR_HOLDING_AND_ACTIVE,
+    RADIO_VOICE_REQ_HANGUP_FOREGROUND_RESUME_BACKGROUND,
+    RADIO_VOICE_REQ_HANGUP_WAITING_OR_BACKGROUND,
+    RADIO_VOICE_REQ_SEND_DTMF,
+    RADIO_VOICE_REQ_START_DTMF,
+    RADIO_VOICE_REQ_STOP_DTMF,
+    RADIO_VOICE_REQ_GET_LAST_CALL_FAIL_CAUSE,
+    binder_voicecall_api_read_last_call_fail_cause_aidl,
+    RADIO_VOICE_REQ_GET_CURRENT_CALLS,
+    binder_voicecall_api_read_call_list_aidl,
+    binder_voicecall_api_read_ecclist_aidl,
+    (RADIO_IND)RADIO_VOICE_IND_SRVCC_STATE_NOTIFY /* IRadioVoice */
+};
 
 /*==========================================================================*
  * API

@@ -1,6 +1,7 @@
 /*
  *  oFono - Open Source Telephony - binder based adaptation
  *
+ *  Copyright (C) 2026 Jolla Mobile Ltd
  *  Copyright (C) 2021-2022 Jolla Ltd.
  *
  *  This program is free software; you can redistribute it and/or modify
@@ -123,21 +124,16 @@ binder_data_manager_assert_data_on(
     BinderDataManager* dm)
     BINDER_INTERNAL;
 
-gboolean
-binder_data_manager_need_set_data_allowed(
-    BinderDataManager* dm)
-    BINDER_INTERNAL;
-
 BinderData*
 binder_data_new(
     BinderDataManager* dm,
-    RadioClient* client,
-    RadioClient* network_client,
+    BinderClients* clients,
     const char* name,
     BinderRadio* radio,
     BinderNetwork* network,
     const BinderDataOptions* options,
-    const BinderSlotConfig* config)
+    const BinderSlotConfig* config,
+    struct ofono_slot* slot)
     BINDER_INTERNAL;
 
 BinderData*
@@ -237,9 +233,22 @@ binder_data_call_find(
     int cid)
     BINDER_INTERNAL;
 
+const BinderDataCall*
+binder_data_call_find_apn(
+    BinderData* data,
+    const char* apn)
+    BINDER_INTERNAL;
+
+gboolean
+binder_data_call_in_use(
+    BinderData* data,
+    int cid)
+    BINDER_INTERNAL;
+
 RadioRequest*
 binder_data_deactivate_data_call_request_new(
-    RadioRequestGroup* group,
+    BinderData* data,
+    RadioRequestGroup* group, /* Used if on the same client */
     int cid,
     RadioRequestCompleteFunc complete,
     GDestroyNotify destroy,
@@ -248,7 +257,8 @@ binder_data_deactivate_data_call_request_new(
 
 RadioRequest*
 binder_data_set_data_allowed_request_new(
-    RadioRequestGroup* group,
+    BinderData* data,
+    RadioRequestGroup* group, /* Used if on the same client */
     gboolean allow,
     RadioRequestCompleteFunc complete,
     GDestroyNotify destroy,

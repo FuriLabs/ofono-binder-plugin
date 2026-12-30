@@ -49,6 +49,19 @@ binder_ext_call_get_interface_flags(
         BINDER_EXT_CALL_INTERFACE_NO_FLAGS;
 }
 
+guint
+binder_ext_call_get_ssn_call_id(
+    BinderExtCall* self,
+    const BinderExtCallSuppSvcNotify* ssn)
+{
+    /*
+     * The notification comes from the implementation, which only has
+     * call_id if it was built against version 2 or later.
+     */
+    return (G_LIKELY(self) && G_LIKELY(ssn) &&
+        GET_IFACE(self)->version >= 2) ? ssn->call_id : 0;
+}
+
 const BinderExtCallInfo* const*
 binder_ext_call_get_calls(
     BinderExtCall* self)
@@ -317,6 +330,22 @@ binder_ext_call_remove_handler(
          */
         GET_IFACE(self)->remove_handler(self, id);
     }
+}
+
+gulong
+binder_ext_call_add_ringback_tone_handler(
+    BinderExtCall* self,
+    BinderExtCallRingbackToneFunc handler,
+    void* user_data)
+{
+    if (G_LIKELY(self)) {
+        BinderExtCallInterface* iface = GET_IFACE(self);
+
+        if (iface->add_ringback_tone_handler) {
+            return iface->add_ringback_tone_handler(self, handler, user_data);
+        }
+    }
+    return 0;
 }
 
 void

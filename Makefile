@@ -11,8 +11,7 @@
 # ofono.pc adds -export-symbols-regex linker option which doesn't  work
 # on all platforms.
 #
-
-LDPKGS = libgbinder-radio libgbinder libmce-glib libglibutil gobject-2.0 glib-2.0 upower-glib
+LDPKGS += libgbinder-radio libgbinder libglibutil gobject-2.0 glib-2.0
 PKGS = ofono $(LDPKGS)
 
 #
@@ -62,6 +61,7 @@ SRC = \
   binder_radio.c \
   binder_radio_caps.c \
   binder_radio_settings.c \
+  binder_system.c \
   binder_sim.c \
   binder_sim_card.c \
   binder_sim_settings.c \
@@ -71,6 +71,18 @@ SRC = \
   binder_util.c \
   binder_voicecall.c \
   binder_plugin.c
+
+# System specific part
+
+SYSTEM ?= mce
+
+SRC += binder_system_$(SYSTEM).c
+ifeq ($(SYSTEM),mce)
+LDPKGS += libmce-glib
+endif
+ifeq ($(SYSTEM),batman)
+LDPKGS += upower-glib
+endif
 
 #
 # Directories
@@ -91,7 +103,8 @@ CC ?= $(CROSS_COMPILE)gcc
 LD = $(CC)
 STRIP ?= strip
 WARNINGS = -Wall
-BASE_FLAGS = -g -fPIC -fvisibility=hidden
+BASE_FLAGS = -g -fPIC -fvisibility=hidden \
+  -Wstrict-aliasing -Wunused-result -Wcast-function-type -Wimplicit-fallthrough
 FULL_CFLAGS = $(BASE_FLAGS) $(CFLAGS) $(DEFINES) $(WARNINGS) -MMD -MP \
   -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_32 \
   -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_MAX_ALLOWED \

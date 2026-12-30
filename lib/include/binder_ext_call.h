@@ -121,6 +121,8 @@ typedef struct binder_ext_call_supp_svc_notify {
     int index;
     BINDER_EXT_TOA type; /* MT only */
     const char* number;  /* MT only */
+    /* Since version 2, read with binder_ext_call_get_ssn_call_id() */
+    guint call_id;       /* The call it is about, 0 if unknown */
 } BinderExtCallSuppSvcNotify;
 
 typedef struct binder_ext_call_info {
@@ -161,6 +163,13 @@ void
     BINDER_EXT_CALL_DISCONNECT_REASON reason,
     void* user_data);
 
+typedef
+void
+(*BinderExtCallRingbackToneFunc)(
+    BinderExtCall* ext,
+    gboolean start,
+    void* user_data);
+
 GType binder_ext_call_get_type(void);
 #define BINDER_EXT_TYPE_CALL (binder_ext_call_get_type())
 #define BINDER_EXT_CALL(obj) (G_TYPE_CHECK_INSTANCE_CAST(obj, \
@@ -181,6 +190,11 @@ binder_ext_call_get_interface_flags(
 const BinderExtCallInfo* const*
 binder_ext_call_get_calls(
     BinderExtCall* ext);
+
+guint
+binder_ext_call_get_ssn_call_id(
+    BinderExtCall* ext,
+    const BinderExtCallSuppSvcNotify* ssn);
 
 guint
 binder_ext_call_dial(
@@ -287,6 +301,12 @@ void
 binder_ext_call_remove_handler(
     BinderExtCall* ext,
     gulong id);
+
+gulong
+binder_ext_call_add_ringback_tone_handler(
+    BinderExtCall* ext,
+    BinderExtCallRingbackToneFunc handler,
+    void* user_data); /* Since 1.1.22 */
 
 void
 binder_ext_call_remove_handlers(
