@@ -1,6 +1,7 @@
 /*
  *  oFono - Open Source Telephony - binder based adaptation
  *
+ *  Copyright (C) 2026 Jolla Mobile Ltd
  *  Copyright (C) 2021-2022 Jolla Ltd.
  *
  *  This program is free software; you can redistribute it and/or modify
@@ -36,7 +37,6 @@ typedef struct binder_registration_state {
     enum ofono_netreg_status status;
     enum ofono_access_technology access_tech;
     RADIO_TECH radio_tech;
-    gboolean em_enabled; /* TRUE is emergency calls are enabled */
     int lac;
     int ci;
 } BinderRegistrationState;
@@ -61,9 +61,7 @@ void
 BinderNetwork*
 binder_network_new(
     const char* path,
-    RadioClient* client,
-    RadioClient* data_client,
-    RadioClient* modem_client,
+    BinderClients* clients,
     const char* log_prefix,
     BinderRadio* radio,
     BinderSimCard* sim_card,

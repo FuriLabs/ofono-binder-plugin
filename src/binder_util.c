@@ -1,6 +1,7 @@
 /*
  *  oFono - Open Source Telephony - binder based adaptation
  *
+ *  Copyright (C) 2026 Jolla Mobile Ltd
  *  Copyright (C) 2021-2022 Jolla Ltd.
  *
  *  This program is free software; you can redistribute it and/or modify
@@ -132,6 +133,20 @@ binder_radio_apn_types_for_profile(
     }
 
     return apn_types;
+}
+
+RADIO_ACCESS_FAMILY
+binder_radio_bearers_for_profile(
+    guint profile_id)
+{
+    /*
+     * Zero means unspecified, which MediaTek RIL expands to everything
+     * except IWLAN. That makes IMS over Wi-Fi impossible.
+     */
+    return (profile_id == RADIO_DATA_PROFILE_IMS) ?
+        (RADIO_ACCESS_FAMILY_GSM | RADIO_ACCESS_FAMILY_UMTS |
+         RADIO_ACCESS_FAMILY_LTE | RADIO_ACCESS_FAMILY_NR |
+         RAF_IWLAN) : RAF_NONE;
 }
 
 RADIO_PDP_PROTOCOL_TYPE
@@ -478,6 +493,10 @@ binder_ofono_access_technology_string(
     case OFONO_ACCESS_TECHNOLOGY_NG_RAN:
     case OFONO_ACCESS_TECHNOLOGY_EUTRA_NR:
         return "nr";
+    case OFONO_ACCESS_TECHNOLOGY_NB_IOT_M1:
+        return "nbiot-m1";
+    case OFONO_ACCESS_TECHNOLOGY_NB_IOT_NB1:
+        return "nbiot-nb1";
     }
     return binder_pool_string(g_strdup_printf("%d (?)", act));
 }
@@ -827,33 +846,6 @@ binder_read_hidl_struct1(
     return gbinder_reader_read_hidl_struct1(&reader, size);
 }
 
-const void*
-binder_read_parcelable(
-    const GBinderReader* args,
-    gsize* out_size)
-{
-    GBinderReader reader;
-
-    /* Read a single AIDL parcelable */
-    gbinder_reader_copy(&reader, args);
-    return gbinder_reader_read_parcelable(&reader, out_size);
-}
-
-gsize
-binder_read_parcelable_size(
-    GBinderReader* reader)
-{
-    /* Read a single AIDL parcelable header and return inner data size */
-    guint32 non_null = 0, payload_size = 0;
-    if (gbinder_reader_read_uint32(reader, &non_null) && non_null &&
-        gbinder_reader_read_uint32(reader, &payload_size) &&
-        payload_size >= sizeof(payload_size)) {
-
-        return payload_size - sizeof(payload_size);
-    }
-    return 0;
-}
-
 char**
 binder_strv_from_hidl_string_vec(
     const GBinderHidlVec* vec)
@@ -868,6 +860,29 @@ binder_strv_from_hidl_string_vec(
             const char* str = strings[i].data.str;
 
             *ptr = str ? gutil_memdup(str, strings[i].len + 1) : g_strdup("");
+        }
+        *ptr = NULL;
+        return out;
+    }
+    return NULL;
+}
+
+/* vec<LinkAddress> (radio 1.5+), whose entries start with the address */
+char**
+binder_strv_from_hidl_link_address_vec(
+    const GBinderHidlVec* vec)
+{
+    if (vec) {
+        const RadioLinkAddress* addrs = vec->data.ptr;
+        char** out = g_new(char*, vec->count + 1);
+        char** ptr = out;
+        guint i;
+
+        for (i = 0; i < vec->count; i++, ptr++) {
+            const GBinderHidlString* addr = &addrs[i].address;
+            const char* str = addr->data.str;
+
+            *ptr = str ? gutil_memdup(str, addr->len + 1) : g_strdup("");
         }
         *ptr = NULL;
         return out;
@@ -890,16 +905,40 @@ binder_read_string16_parse_int(
     return ret;
 }
 
+/*
+ * Reads the length of an AIDL array. A null array (-1) reads as empty.
+ * Any other negative length, and one that the rest of the parcel can't
+ * possibly hold (every element takes at least 4 bytes), is rejected so
+ * that the caller doesn't size anything by it.
+ */
+gboolean
+binder_read_array_count(
+    GBinderReader* reader,
+    guint* count)
+{
+    gint32 n;
+
+    *count = 0;
+    if (gbinder_reader_read_int32(reader, &n)) {
+        if (n == -1) {
+            return TRUE;
+        } else if (n >= 0 &&
+            (gsize)n <= gbinder_reader_bytes_remaining(reader) / 4) {
+            *count = n;
+            return TRUE;
+        }
+        ofono_warn("Invalid array length %d", n);
+    }
+    return FALSE;
+}
+
 char**
 binder_strv_from_string16_array(
     GBinderReader* reader)
 {
-    if (reader) {
-        gint32 count;
-        gbinder_reader_read_int32(reader, &count);
-        if (count < 0) {
-            count = 0;
-        }
+    guint count;
+
+    if (binder_read_array_count(reader, &count)) {
         char** out = g_new(char*, count + 1);
         char** ptr = out;
         guint i;
@@ -913,6 +952,28 @@ binder_strv_from_string16_array(
         return out;
     }
     return NULL;
+}
+
+/*
+ * There seems to be extra 4 bytes (typically 0x01, 0x00, 0x00, 0x00)
+ * before the tag in AIDL unions.
+ */
+gboolean
+binder_read_aidl_union_tag(
+    GBinderReader* reader,
+    gint32* tag)
+{
+    return gbinder_reader_read_int32(reader, NULL) &&
+        gbinder_reader_read_int32(reader, tag);
+}
+
+void
+binder_append_aidl_union_tag(
+    GBinderWriter* writer,
+    int tag)
+{
+    gbinder_writer_append_int32(writer, 1);
+    gbinder_writer_append_int32(writer, tag);
 }
 
 guint
@@ -948,8 +1009,13 @@ binder_copy_hidl_string_impl(
     dest->owns_buffer = TRUE;
     if (len > 0) {
         /* GBinderWriter takes ownership of the string contents */
+        char* str = gbinder_writer_malloc(writer, len + 1);
+
+        /* src isn't necessarily NULL-terminated at len */
+        memcpy(str, src, len);
+        str[len] = 0;
         dest->len = (guint32) len;
-        dest->data.str = gbinder_writer_memdup(writer, src, len + 1);
+        dest->data.str = str;
     } else {
         /* Replace NULL strings with empty strings */
         dest->data.str = binder_empty_str;
@@ -973,8 +1039,8 @@ binder_copy_hidl_string_len(
     const char* src,
     gssize len)
 {
-    binder_copy_hidl_string_impl(writer, dest, src, (src && len < 0) ?
-        strlen(src) : 0);
+    binder_copy_hidl_string_impl(writer, dest, src, !src ? 0 :
+        (len < 0) ? (gssize) strlen(src) : len);
 }
 
 void
@@ -992,6 +1058,65 @@ binder_append_hidl_string_with_parent(
     /* Strings are NULL-terminated, hence len + 1 */
     gbinder_writer_append_buffer_object_with_parent(writer, str->data.str,
         str->len + 1, &parent);
+}
+
+const void*
+binder_read_byte_array_hidl(
+    GBinderReader* reader,
+    gsize* len)
+{
+    return gbinder_reader_read_hidl_byte_vec(reader, len);
+}
+
+const char*
+binder_read_string_arg_hidl(
+    GBinderReader* reader,
+    char** alloc)
+{
+    *alloc = NULL;
+    return gbinder_reader_read_hidl_string_c(reader);
+}
+
+const char*
+binder_read_string_arg_aidl(
+    GBinderReader* reader,
+    char** alloc)
+{
+    return (*alloc = gbinder_reader_read_string16(reader));
+}
+
+void
+binder_write_string_arg_hidl(
+    GBinderWriter* writer,
+    const char* arg)
+{
+    gbinder_writer_append_hidl_string_copy(writer, arg);
+}
+
+void
+binder_write_string_arg_aidl(
+    GBinderWriter* writer,
+    const char* arg)
+{
+    gbinder_writer_append_string16(writer, arg);
+}
+
+void
+binder_take_string_arg_hidl(
+    GBinderWriter* writer,
+    char* arg)
+{
+    gbinder_writer_add_cleanup(writer, g_free, arg);
+    gbinder_writer_append_hidl_string(writer, arg);
+}
+
+void
+binder_take_string_arg_aidl(
+    GBinderWriter* writer,
+    char* arg)
+{
+    gbinder_writer_append_string16(writer, arg);
+    g_free(arg);
 }
 
 /*
