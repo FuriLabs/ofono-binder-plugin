@@ -25,7 +25,7 @@ all: debug release pkgconfig
 
 VERSION_MAJOR = 1
 VERSION_MINOR = 1
-VERSION_RELEASE = 28
+VERSION_RELEASE = 44
 
 # Version for pkg-config
 PCVERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_RELEASE)
@@ -72,7 +72,8 @@ COVERAGE_BUILD_DIR = $(BUILD_DIR)/coverage
 CC ?= $(CROSS_COMPILE)gcc
 LD = $(CC)
 STRIP ?= strip
-WARNINGS = -Wall -Wstrict-aliasing -Wunused-result
+WARNINGS = -Wall -Wstrict-aliasing -Wunused-result \
+  -Wcast-function-type -Wimplicit-fallthrough
 INCLUDES = -I$(INCLUDE_DIR)
 BASE_FLAGS = -fPIC -g
 FULL_CFLAGS = $(BASE_FLAGS) $(CFLAGS) $(DEFINES) $(WARNINGS) $(INCLUDES) \
@@ -158,16 +159,7 @@ clean:
 	rm -f *~ $(SRC_DIR)/*~ $(INCLUDE_DIR)/*~
 	rm -fr $(BUILD_DIR)
 
-$(BUILD_DIR):
-	mkdir -p $@
-
-$(DEBUG_BUILD_DIR):
-	mkdir -p $@
-
-$(RELEASE_BUILD_DIR):
-	mkdir -p $@
-
-$(COVERAGE_BUILD_DIR):
+$(BUILD_DIR) $(DEBUG_BUILD_DIR) $(RELEASE_BUILD_DIR) $(COVERAGE_BUILD_DIR):
 	mkdir -p $@
 
 $(DEBUG_BUILD_DIR)/%.o : $(SRC_DIR)/%.c

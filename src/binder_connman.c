@@ -1,6 +1,7 @@
 /*
  *  oFono - Open Source Telephony - binder based adaptation
  *
+ *  Copyright (C) 2026 Jolla Mobile Ltd
  *  Copyright (C) 2019-2021 Jolla Ltd.
  *
  *  This program is free software; you can redistribute it and/or modify
@@ -289,14 +290,14 @@ connman_tech_set_property(
 
     dbus_message_iter_next(it);
     dbus_message_iter_recurse(it, &var);
-    dbus_message_iter_get_basic(&var, &value);
-    if (!g_ascii_strcasecmp(key, CONNMAN_TECH_CONNECTED)) {
-        if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_BOOLEAN) {
+
+    /* e.g. "Interfaces" is an array */
+    if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_BOOLEAN) {
+        dbus_message_iter_get_basic(&var, &value);
+        if (!g_ascii_strcasecmp(key, CONNMAN_TECH_CONNECTED)) {
             connman_set_tech_connected(tech, value.bool_val);
             return CONNMAN_TECH_CONNECTED_BIT;
-        }
-    } else if (!g_ascii_strcasecmp(key, CONNMAN_TECH_TETHERING)) {
-        if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_BOOLEAN) {
+        } else if (!g_ascii_strcasecmp(key, CONNMAN_TECH_TETHERING)) {
             connman_set_tech_tethering(tech, value.bool_val);
             return CONNMAN_TECH_TETHERING_BIT;
         }
@@ -507,7 +508,7 @@ binder_connman_new()
         DBusConnection* connection;
 
         dbus_error_init(&error);
-        connection = dbus_bus_get(CONNMAN_BUS, NULL);
+        connection = dbus_bus_get(CONNMAN_BUS, &error);
 
         if (connection) {
             instance = g_object_new(THIS_TYPE, NULL);
@@ -532,19 +533,17 @@ binder_connman_ref(
 
     if (G_LIKELY(self)) {
         g_object_ref(self);
+        return connman;
+    } else {
+        return NULL;
     }
-    return connman;
 }
 
 void
 binder_connman_unref(
     BinderConnman* connman)
 {
-    ConnManObject* self = connman_object_cast(connman);
-
-    if (G_LIKELY(self)) {
-        g_object_unref(self);
-    }
+    gutil_object_unref(connman_object_cast(connman));
 }
 
 gulong

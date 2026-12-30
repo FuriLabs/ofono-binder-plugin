@@ -15,11 +15,11 @@ LIBDIR=/usr/lib/$(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 INCLUDEDIR=/usr/include/$(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 
 override_dh_auto_build:
-	make -j$(NUMJOBS) PLUGINDIR=$(PLUGINDIR) KEEP_SYMBOLS=1 release
+	make -j$(NUMJOBS) PLUGINDIR=$(PLUGINDIR) KEEP_SYMBOLS=1 SYSTEM=batman release
 	make -j$(NUMJOBS) -C lib LIBDIR=$(LIBDIR) KEEP_SYMBOLS=1 release pkgconfig
 
 override_dh_auto_install:
-	make DESTDIR=$(CURDIR)/debian/tmp PLUGINDIR=$(PLUGINDIR) install
+	make DESTDIR=$(CURDIR)/debian/tmp PLUGINDIR=$(PLUGINDIR) SYSTEM=batman install
 	make DESTDIR=$(CURDIR)/debian/tmp -C lib LIBDIR=$(LIBDIR) TARGET_INCLUDE_DIR=$(INCLUDEDIR) install install-dev
 	find $(CURDIR)/debian
 
